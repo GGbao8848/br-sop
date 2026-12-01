@@ -1,0 +1,29 @@
+# Python / 虚拟环境
+__pycache__/
+*.py[cod]
+.venv/
+.venv-*/
+
+# 数据集与训练产物
+datasets/
+runs/
+*.onnx
+*.pt
+*.pth
+*.engine
+*.bin
+*.xml
+*_openvino_model/
+
+# 测试图片与生成结果
+bus.jpg
+*_det.jpg
+*_det.png
+bench_result.json
+yolox_bench_result.json
+
+# 系统 / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
