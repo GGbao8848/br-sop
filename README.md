@@ -48,6 +48,7 @@ python yolox_bench.py --model your_model.onnx --size 640 --names person,helmet,v
 ## 文档
 
 - [完整验证报告：训练/推理实测、NVIDIA 训练流程、交付与许可证说明](README_交付方案.md)
+- [本推理机配置与实测报告（Intel Arc 130T，2026-12-02）](docs/inference-machine-report.md)
 
 ## 许可证
 
