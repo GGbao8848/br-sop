@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>br-sop · 实时检测</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">br<span class="logo-dash">-</span>sop</span>
+      <span class="subtitle">YOLOX · OpenVINO 实时目标检测</span>
+    </div>
+    <div class="status" id="status">
+      <span class="dot idle" id="dot"></span>
+      <span id="statusText">未启动</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="viewer">
+      <div class="video-shell">
+        <img id="stream" alt="实时检测画面" hidden>
+        <div class="placeholder" id="placeholder">
+          <div class="placeholder-mark">▣</div>
+          <h2>等待开始检测</h2>
+          <p>在右侧填写相机信息，点击“开始检测”</p>
+        </div>
+        <div class="hud hud-left" id="hud" hidden>
+          <span id="hudFps">-- FPS</span>
+          <span id="hudInfer">-- ms</span>
+          <span id="hudRes">--</span>
+        </div>
+        <div class="hud hud-right" id="hudRight" hidden>
+          <span id="hudModel">--</span>
+          <span id="hudDevice">--</span>
+          <span id="hudSize">--</span>
+        </div>
+        <div class="error-banner" id="errorBanner" hidden></div>
+      </div>
+      <div class="viewer-actions">
+        <button id="snapshotBtn" class="btn ghost" disabled>保存截图</button>
+        <span class="hint">建议使用子码流 102 / H.264 / 720p，延迟最低</span>
+      </div>
+    </section>
+
+    <aside class="panel">
+      <section class="card">
+        <h3>相机连接</h3>
+        <label class="field">IP 地址
+          <input id="ip" value="192.168.1.64" spellcheck="false" autocomplete="off">
+        </label>
+        <div class="row">
+          <label class="field">端口
+            <input id="port" type="number" value="554" min="1" max="65535">
+          </label>
+          <label class="field">码流
+            <select id="channel">
+              <option value="102" selected>102 子码流</option>
+              <option value="101">101 主码流</option>
+            </select>
+          </label>
+        </div>
+        <div class="row">
+          <label class="field">用户名
+            <input id="user" value="admin" spellcheck="false" autocomplete="off">
+          </label>
+          <label class="field">密码
+            <input id="password" type="password" placeholder="相机密码" autocomplete="off">
+          </label>
+        </div>
+        <p class="hint" id="passwordHint">密码只发送到本机后端，不写入磁盘。</p>
+        <div class="actions">
+          <button id="startBtn" class="btn primary">开始检测</button>
+          <button id="stopBtn" class="btn ghost" disabled>停止</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h3>推理设置</h3>
+        <label class="field">模型
+          <select id="model"></select>
+        </label>
+        <label class="field">设备
+          <select id="device"></select>
+        </label>
+        <label class="field slider-field">置信度 <span id="confValue" class="mono">0.30</span>
+          <input id="conf" type="range" min="0.05" max="0.95" step="0.05" value="0.30">
+        </label>
+        <p class="hint">切换模型或设备后，点“开始检测”会重启并生效；置信度实时生效。</p>
+      </section>
+
+      <section class="card detections-card">
+        <div class="card-head">
+          <h3>检测结果</h3>
+          <span class="badge" id="detCount">0</span>
+        </div>
+        <ul class="det-list" id="detList">
+          <li class="empty">暂无目标</li>
+        </ul>
+      </section>
+
+      <section class="card stats-card">
+        <h3>运行状态</h3>
+        <dl class="stats">
+          <div><dt>相机帧率</dt><dd id="statCam">--</dd></div>
+          <div><dt>检测帧率</dt><dd id="statProc">--</dd></div>
+          <div><dt>推理耗时</dt><dd id="statInfer">--</dd></div>
+          <div><dt>累计帧数</dt><dd id="statFrames">--</dd></div>
+        </dl>
+      </section>
+    </aside>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -19,14 +19,15 @@ uv venv --python 3.11 .venv-yolox || goto :err
 
 echo.
 echo [2/3] Installing OpenVINO + runtime deps ...
-uv pip install --python .venv-yolox\Scripts\python.exe openvino numpy opencv-python pyyaml || goto :err
+uv pip install --python .venv-yolox\Scripts\python.exe openvino numpy opencv-python pyyaml flask || goto :err
 
 echo.
 echo [3/3] Checking devices ...
 .venv-yolox\Scripts\python.exe -c "import openvino as ov; c=ov.Core(); print('OpenVINO', ov.__version__); print('devices:', c.available_devices); print('GPU:', c.get_property('GPU','FULL_DEVICE_NAME') if 'GPU' in c.available_devices else 'N/A')"
 
 echo.
-echo Done. Run:  run_yolox_bench.bat
+echo Done. Run:  run_yolox_bench.bat  (benchmark)
+echo             run_web.bat         (realtime web UI)
 pause
 exit /b 0
 
