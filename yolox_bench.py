@@ -59,7 +59,17 @@ def letterbox(img, size):
     return padded, r, (left, top)
 
 
-def preprocess(img, size):
+def preprocess(img, size, compiled=None):
+    # The 1214 training pipeline uses YOLOX's native top-left BGR transform.
+    # Only graphs exported with the explicit input name opt in.
+    if compiled is not None and "images_bgr_topleft" in compiled.input(0).get_names():
+        h, w = img.shape[:2]
+        ratio = min(size / h, size / w)
+        nw, nh = max(1, int(w * ratio)), max(1, int(h * ratio))
+        padded = np.full((size, size, 3), 114, dtype=np.uint8)
+        padded[:nh, :nw] = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        x = np.ascontiguousarray(padded.transpose(2, 0, 1), dtype=np.float32)
+        return x[None], ratio, (0, 0)
     padded, ratio, pad = letterbox(img, size)  # BGR
     x = padded[:, :, ::-1].transpose(2, 0, 1)  # BGR -> RGB, HWC -> CHW
     return np.ascontiguousarray(x, dtype=np.float32)[None], ratio, pad
@@ -151,7 +161,7 @@ def run_model(spec, img, device, iters=50):
     compiled = core.compile_model(model, device)
     out_port = compiled.output(0)
 
-    x, ratio, pad = preprocess(img, spec["size"])
+    x, ratio, pad = preprocess(img, spec["size"], compiled)
 
     def infer():
         return compiled([x])[out_port]
@@ -169,7 +179,7 @@ def run_model(spec, img, device, iters=50):
     # 端到端（前处理 + 推理 + 解码 + NMS）
     t0 = time.perf_counter()
     for _ in range(iters):
-        xx, rr, pp = preprocess(img, spec["size"])
+        xx, rr, pp = preprocess(img, spec["size"], compiled)
         out = compiled([xx])[out_port]
         b, s, c = decode(out, spec["size"])
         postprocess(b, s, c, rr, pp)

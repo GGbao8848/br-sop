@@ -41,7 +41,7 @@ def class_color(cls_id):
 
 
 def detect(compiled, out_port, img, size, conf, iou):
-    x, ratio, pad = preprocess(img, size)
+    x, ratio, pad = preprocess(img, size, compiled)
     t0 = time.perf_counter()
     out = compiled([x])[out_port]
     infer_ms = (time.perf_counter() - t0) * 1000
@@ -151,7 +151,7 @@ def main():
     cv2.imwrite("yolox_rtsp_demo_raw.jpg", frame)
     print(f"[OUT] {args.out} / yolox_rtsp_demo_raw.jpg")
 
-    x, _, _ = preprocess(frame, args.size)
+    x, _, _ = preprocess(frame, args.size, compiled)
     compiled([x])[out_port]
     t0 = time.perf_counter()
     iters = 30
