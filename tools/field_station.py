@@ -15,6 +15,7 @@ import webbrowser
 from field_review import CFG, COUNT, HOME, Model, VIEWS, cv, folder, np, register, resize, run
 from field_vision import LABELS
 import field_secret
+from live_sop import Live
 
 TITLES={"side":"侧视","top":"俯视"}
 
@@ -57,6 +58,7 @@ class Camera:
         self.lock=threading.Lock()
         self.writer=None
         self.error=""
+        self.live=None
         self.last=0
         self.fps=0
         self.preview=None
@@ -99,8 +101,14 @@ class Camera:
                 frame=resize(raw)
                 self.last=now
                 self.latest=(frame,now)
+                pts=cap.get(cv.CAP_PROP_POS_MSEC)
                 with self.lock:
-                    if self.writer and now>=self.writer.start:self.writer.write(frame,now,cap.get(cv.CAP_PROP_POS_MSEC))
+                    if self.writer and now>=self.writer.start:self.writer.write(frame,now,pts)
+                if self.live:
+                    try:self.live.submit(self.view,frame,now,pts)
+                    except Exception:
+                        self.live.note="实时判定异常，录像继续"
+                        self.live=None
         except Exception:
             self.error="连接、解码或磁盘写入失败"
         finally:
@@ -131,7 +139,8 @@ class Camera:
                     pts=registered[0] if self.view=="side" else registered
                     for k,pt in enumerate(pts):
                         x,y=np.rint(pt*.5).astype(int)
-                        color=(120,243,80) if k<COUNT else (20,167,254)
+                        color=(70,216,255) if k<COUNT else (150,138,133)
+                        if k<COUNT and self.live and LABELS[k] in self.live.checked:color=(105,240,73)
                         if self.view=="side":
                             base=tuple(np.rint(registered[1,k]*.5).astype(int))
                             cv.line(vis,(x,y),base,color,1,cv.LINE_AA)
@@ -168,6 +177,9 @@ class App:
         self.clock=tk.StringVar(value="未录制")
         self.status={v:tk.StringVar(value="离线") for v in VIEWS}
         self.images={}
+        self.live=Live()
+        self.tiles=[]
+        self.round_no=1
         try:user,pwd=field_secret.load()
         except Exception:user,pwd="",""
         self.remember=tk.BooleanVar(value=bool(pwd))
@@ -197,10 +209,13 @@ class App:
         def btn(f,t,cmd,style="TButton"):
             b=ttk.Button(f,text=t,command=cmd,style=style);b.pack(side="left",padx=4,pady=5);return b
         bar=row(pad=12)
-        lab(bar,"双机位现场验证",font=("Microsoft YaHei UI",18,"bold"))
-        lab(bar,"反向件    /    先核对参考点，再录制一轮    ·    不控制产线")
+        lab(bar,"SOP  /  实时验证",font=("Microsoft YaHei UI",18,"bold"))
+        lab(bar,"反向件   ·   双路视觉确认   ·   不控制产线")
+        btn(bar,"相机设置",self.toggle_settings)
         tk.Label(bar,textvariable=self.clock,fg="#9c321b",font=("Consolas",15,"bold"),bg="#eef2f5").pack(side="right")
         f=row("white",2)
+        self.settings=f
+        f.pack_forget()
         for key,name,w in [("side","侧视",16),("top","俯视",16),("channel","通道",5),("user","共用账号",10),("pwd","共用密码",15)]:
             lab(f,name)
             if key=="channel":
@@ -212,6 +227,7 @@ class App:
         remember.pack(side="left");self.widgets.append(remember)
         self.widgets.append(btn(f,"清除",self.forget))
         f=row(pad=4)
+        self.controls=f
         self.connect=btn(f,"连接两台相机",self.connect_pair,"Main.TButton")
         self.close=btn(f,"断开",self.disconnect)
         self.record=btn(f,"开始录制",self.begin,"Main.TButton")
@@ -219,7 +235,7 @@ class App:
         self.import_btn=btn(f,"复核已有录像",self.import_files)
         self.review=btn(f,"打开报告",self.open)
         btn(f,"记录目录",lambda:os.startfile(self.out or HOME))
-        lab(f,"绿圈 目标   橙圈 干扰   蓝框 工具")
+        btn(f,"新一件 · 清零",self.new_round,"Main.TButton")
         box=tk.Frame(self.root,bg="#eef2f5");box.pack(padx=18,fill="both",expand=True)
         box.grid_rowconfigure(0,weight=1)
         for i,v in enumerate(VIEWS):
@@ -230,9 +246,44 @@ class App:
             tk.Label(a,textvariable=self.status[v],bg="#102334",fg="white",anchor="w").pack(side="bottom",fill="x",pady=7,padx=12)
             self.images[v]=tk.Label(a,bg="#0b1925",fg="#9cb3c1",text="等待连接")
             self.images[v].pack(expand=True,fill="both")
-        f=row("white")
-        tk.Label(f,textvariable=self.msg,fg="#153c52",bg="white",anchor="w",wraplength=940,justify="left",pady=8).pack(fill="x",padx=12)
-        lab(row(pad=4),"录制前后各保留数秒可见移动。预览为抽帧显示，停止后逐帧分析。缺少证据时请人工复核。",fg="#445b6e")
+        footer=tk.Frame(self.root,bg="#eef2f5")
+        footer.pack(fill="x",side="bottom",padx=20,pady=10)
+        title=tk.Frame(footer,bg="#eef2f5");title.pack(fill="x",pady=(0,8))
+        self.total=lab(title,"",font=("Microsoft YaHei UI",15,"bold"))
+        self.outcome=lab(title,"",fg="#365064")
+        tk.Label(title,text="黄色  未测 / 待确认      绿色  已确认",bg="#eef2f5",fg="#35505d").pack(side="right")
+        strip=tk.Frame(footer,bg="#eef2f5");strip.pack(fill="x")
+        for i,code in enumerate(LABELS[:COUNT]):
+            strip.columnconfigure(i,weight=1,uniform="points")
+            cell=tk.Frame(strip);cell.grid(row=0,column=i,sticky="ew",padx=3)
+            num=tk.Label(cell,text=code,font=("Consolas",21,"bold"))
+            num.pack(fill="x",pady=(9,0))
+            state=tk.Label(cell,font=("Microsoft YaHei UI",10,"bold"))
+            state.pack(fill="x",pady=(0,9))
+            self.tiles.append((cell,num,state))
+        tk.Label(footer,textvariable=self.msg,fg="#153c52",bg="#eef2f5",anchor="w",pady=6).pack(fill="x")
+
+    def toggle_settings(self):
+        if self.settings.winfo_manager():self.settings.pack_forget()
+        else:self.settings.pack(before=self.controls,fill="x",padx=18,pady=2)
+
+    def new_round(self):
+        if self.live.checked and not messagebox.askyesno("新一件","清除本件的点位状态？已保存的录像不受影响。"):return
+        self.round_no+=1
+        self.live.reset()
+        self.show_points()
+
+    def show_points(self):
+        good=self.live.checked.copy()
+        self.total.config(text=f"第 {self.round_no} 件    已确认  {len(good)} / {COUNT}")
+        self.outcome.config(text=self.live.note)
+        for code,(cell,num,state) in zip(LABELS,self.tiles):
+            ok=code in good
+            bg,fg=("#158353","#ffffff") if ok else ("#ffda67","#463511")
+            if cell.cget("bg")==bg:continue
+            cell.config(bg=bg)
+            num.config(bg=bg,fg=fg)
+            state.config(bg=bg,fg=fg,text="✓ 已确认" if ok else "待确认")
 
     def busy(self,mode):
         self.mode=mode
@@ -272,7 +323,9 @@ class App:
             if self.remember.get():field_secret.save(d["user"],d["pwd"])
             else:field_secret.forget()
             self.stop=threading.Event()
+            self.live.reset()
             self.cams={v:Camera(v,urls[v],self.stop,self.ui,self.models[v]) for v in VIEWS}
+            for cam in self.cams.values():cam.live=self.live
             self.busy("连接中")
             self.msg.set("正在连接，请等两路画面都出现后核对点位…")
             for cam in self.cams.values():cam.start()
@@ -365,7 +418,8 @@ class App:
             self.status[v].set(info)
         if self.mode=="连接中" and online==2:
             self.busy("预览")
-            self.msg.set("请对照实物看绿圈和橙圈是否准确。若配准失败，本轮只保留录像和复核信息。")
+            self.msg.set("实时判定中   ·   蓝框为工具，灰圈为干扰点。更换工件请点「新一件」，录像可独立开启。")
+        self.show_points()
         if self.mode=="录制":
             elapsed=max(0,int(time.monotonic()-self.start_time))
             counts=" / ".join(str(c.writer.frames if c.writer else 0) for c in self.cams.values())
