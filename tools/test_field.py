@@ -15,6 +15,26 @@ def track(delay=0):
     return Track(data)
 
 class TestField(unittest.TestCase):
+    def test_pose_guard(self):
+        loc=geom.SideLocator.__new__(geom.SideLocator)
+        loc.shafts=np.float32([[[500,400],[1200,750]],[[500,440],[1200,790]]])
+        shift=np.array([[1.,0,-180],[0,1,-80],[0,0,1]])
+        self.assertTrue(loc.valid_geometry(shift))
+        for bad in (np.array([[-1.,0,1600],[0,1,0],[0,0,1]]),
+                    np.diag([1.,.35,1.]),np.array([[1.,0,-700],[0,1,0],[0,0,1]])):
+            self.assertFalse(loc.valid_geometry(bad))
+
+    def test_no_stale_pose(self):
+        loc=geom.SideLocator.__new__(geom.SideLocator)
+        loc.prior=np.eye(3)
+        loc.keyframe=object()
+        with patch.object(loc,"from_keyframe",return_value=None), \
+             patch.object(loc,"follow",return_value=None), \
+             patch.object(loc,"near_fit",return_value=None), \
+             patch.object(loc,"wide_fit",return_value=None):
+            self.assertIsNone(loc.locate(np.zeros((1080,1920,3),np.uint8)))
+            self.assertIsNone(loc.prior)
+
     def test_shift(self):
         a,b=track(),track(400)
         idx,cc,dt=sync(a,b,100)

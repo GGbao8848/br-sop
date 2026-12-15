@@ -51,9 +51,13 @@ class Locator:
         self.sift = cv.SIFT_create(nfeatures=3200, contrastThreshold=0.024)
         self.bf = cv.BFMatcher()
         self.refs = {}
+        self.detail = {}
         cfg = json.loads((config or folder / "studs.json").read_text(encoding="utf-8"))
         for name, poly in MASKS.items():
-            ref = gray(cv.imread(str(folder / (name + ".jpg"))))
+            source=cv.imread(str(folder / (name + ".jpg")))
+            ref = gray(source)
+            if name in CFG.get("fine_exclusions",{}):
+                self.detail[name]=cv.resize(cv.cvtColor(source,cv.COLOR_BGR2GRAY),(1920,1080),interpolation=cv.INTER_AREA)
             mask = cv.fillPoly(np.zeros_like(ref), [np.int32(np.array(poly) * 1.5)], 255)
             key, desc = self.sift.detectAndCompute(ref, mask)
             self.refs[name] = (cfg[name], key, desc)
@@ -95,7 +99,27 @@ class Locator:
         options.sort(key=lambda result: -result["inliers"])
         if not options or (len(options) > 1 and options[0]["inliers"] < 1.5 * options[1]["inliers"]):
             return None
-        return options[0]
+        result=options[0]
+        name=result["template"]
+        if name in self.detail:
+            self.refine_exclusions(frame,result,name)
+        return result
+
+    def refine_exclusions(self,frame,result,name):
+        """Bounded template check only for configured small distractors."""
+        image=cv.resize(cv.cvtColor(frame,cv.COLOR_BGR2GRAY),(1920,1080),interpolation=cv.INTER_AREA)
+        scale=frame.shape[1]/1920
+        for i in CFG["fine_exclusions"][name]:
+            x,y=np.rint(np.array(self.refs[name][0]["nearby_exclusions_4k"][i])/2).astype(int)
+            u,v=np.rint(np.array(result["exclude"][i])/scale).astype(int)
+            if not (16<=u<1904 and 16<=v<1064 and 10<=x<1910 and 10<=y<1070):continue
+            tile=self.detail[name][y-10:y+11,x-10:x+11]
+            if tile.std()<8:continue
+            m=cv.matchTemplate(image[v-16:v+17,u-16:u+17],tile,cv.TM_CCOEFF_NORMED)
+            _,score,_,(a,b)=cv.minMaxLoc(m)
+            m[max(0,b-2):b+3,max(0,a-2):a+3]=-1
+            if score>.77 and score-m.max()>.05 and np.hypot(a-6,b-6)<=4:
+                result["exclude"][i]=[float((u+a-6)*scale),float((v+b-6)*scale)]
 
 class SideLocator:
     def __init__(self):
@@ -110,9 +134,138 @@ class SideLocator:
         self.sift=cv.SIFT_create(nfeatures=4200,contrastThreshold=.019)
         self.bf=cv.BFMatcher()
         self.k0,self.d0=self.sift.detectAndCompute(ref,self.mask)
+        self.ref=ref
+        self.wide_mask=cv.dilate(self.mask,np.ones((701,701),np.uint8))
+        self.wide=cv.SIFT_create(nfeatures=8000,contrastThreshold=.012)
+        self.keys,desc=self.wide.detectAndCompute(ref,self.mask)
+        self.descriptors=self.root_sift(desc)
+        self.local_support=0
+        self.method=""
+        self.prior=None
+        self.keyframe=None
+        self.corners=cv.goodFeaturesToTrack(ref,600,.008,9,mask=self.mask)
+
+    @staticmethod
+    def root_sift(d):
+        return np.sqrt(d/np.maximum(d.sum(axis=1,keepdims=True),1e-9))
+
+    def valid_geometry(self,H):
+        if H is None or not np.isfinite(H).all():return False
+        pts=self.shafts.mean(axis=0)
+        # Inspect the local Jacobian throughout the part, including the far ends.
+        p=project(pts,H)
+        u=(project(pts+[20,0],H)-p)/20
+        v=(project(pts+[0,20],H)-p)/20
+        if np.any(u[:,0]<.55) or np.any(v[:,1]<.55):return False
+        if np.max(np.abs(np.r_[u[:,1],v[:,0]]))>.46:return False
+        sv=np.linalg.svd(np.stack([u,v],axis=1),compute_uv=False)
+        if sv.min()<.58 or sv.max()>1.55 or np.max(sv[:,0]/sv[:,1])>1.55:return False
+        pos=project(self.shafts,H)
+        return bool(np.all(pos>=0) and np.all(pos<[1920,1080]))
+
+    def verify_patches(self,image,H):
+        # Independent local appearance check on the rectified image. Never
+        # snap a single covered point to a nearby edge or tool highlight.
+        aligned=cv.warpPerspective(image,H,(1920,1080),flags=cv.WARP_INVERSE_MAP|cv.INTER_LINEAR)
+        anchors=self.shafts.mean(axis=0)
+        support=[]
+        for idx,(x,y) in enumerate(np.rint(anchors).astype(int)):
+            if not (26<=x<1894 and 29<=y<1051):continue
+            tpl=self.ref[y-20:y+21,x-17:x+18]
+            if tpl.std()<5:continue
+            roi=aligned[y-29:y+30,x-26:x+27]
+            _,score,_,pos=cv.minMaxLoc(cv.matchTemplate(roi,tpl,cv.TM_CCOEFF_NORMED))
+            if score>.61 and np.linalg.norm(np.subtract(pos,9))<7:support.append(idx)
+        self.local_support=len(support)
+        if len(support)<8 or sum(k<COUNT for k in support)<3:return False
+        spread=np.ptp(anchors[support],axis=0)
+        return bool(np.all(spread>.38*np.ptp(anchors,axis=0)))
+
+    def wide_fit(self,image):
+        key,desc=self.wide.detectAndCompute(image,self.wide_mask)
+        if desc is None or len(desc)<2:return None
+        good=[m for m,n in self.bf.knnMatch(self.descriptors,self.root_sift(desc),k=2)
+              if m.distance<.77*n.distance]
+        if len(good)<24:return None
+        a=np.float32([self.keys[m.queryIdx].pt for m in good])
+        b=np.float32([key[m.trainIdx].pt for m in good])
+        H,mask=cv.findHomography(a,b,cv.USAC_MAGSAC,3.)
+        if not self.valid_geometry(H) or mask.sum()<24 or mask.mean()<.35:return None
+        keep=mask.ravel().astype(bool)
+        if cv.contourArea(cv.convexHull(a[keep]))<95000:return None
+        err=np.median(np.linalg.norm(project(a[keep],H)-b[keep],axis=1))
+        if err>2 or not self.verify_patches(image,H):return None
+        xy=project(self.shafts,H).reshape(self.shafts.shape)
+        self.prior=H
+        # A strong, unoccluded independent fit can anchor later obstructed frames.
+        # Keep it in memory only. Never use a tracked frame as a new anchor.
+        if self.local_support>=12 and mask.sum()>=45:
+            roi=cv.warpPerspective(self.mask,H,(1920,1080),flags=cv.INTER_NEAREST)
+            points=cv.goodFeaturesToTrack(image,500,.01,10,mask=roi)
+            if points is not None:self.keyframe=(image.copy(),points,H.copy())
+        return xy,int(mask.sum()),float(err)
+
+    def from_keyframe(self,image):
+        start,p,H=self.keyframe
+        q,ok,err=cv.calcOpticalFlowPyrLK(start,image,p,None,winSize=(21,21),maxLevel=2)
+        good=(ok[:,0]==1)&(err[:,0]<14)&(np.linalg.norm(q-p,axis=2)[:,0]<24)
+        if good.sum()<60:return None
+        a,b=p[good,0],q[good,0]
+        update,sel=cv.findHomography(a,b,cv.USAC_MAGSAC,2.)
+        if update is None or sel.sum()<60 or sel.mean()<.65:return None
+        use=sel[:,0].astype(bool)
+        fit=update@H
+        if not self.valid_geometry(fit) or cv.contourArea(cv.convexHull(a[use]))<95000:return None
+        err=np.median(np.linalg.norm(project(a[use],update)-b[use],axis=1))
+        if err>1 or not self.verify_patches(image,fit):return None
+        self.prior=fit
+        return project(self.shafts,fit).reshape(self.shafts.shape),int(sel.sum()),float(err)
+
+    def follow(self,image):
+        # Re-fit from the immutable reference every time. Never return a cached pose.
+        H=self.prior
+        aligned=cv.warpPerspective(image,H,(1920,1080),flags=cv.WARP_INVERSE_MAP|cv.INTER_LINEAR)
+        pts=self.corners
+        if pts is None:return None
+        q,ok,errors=cv.calcOpticalFlowPyrLK(self.ref,aligned,pts,None,winSize=(21,21),maxLevel=2)
+        good=(ok.ravel()==1)&(errors.ravel()<22)&(np.linalg.norm(q-pts,axis=2).ravel()<16)
+        if good.sum()<40:return None
+        a=pts[good,0]
+        b=project(q[good],H)
+        fit,mask=cv.findHomography(a,b,cv.USAC_MAGSAC,2.5)
+        if not self.valid_geometry(fit) or mask.sum()<35 or mask.mean()<.5:return None
+        use=mask.ravel().astype(bool)
+        if cv.contourArea(cv.convexHull(a[use]))<95000:return None
+        err=np.median(np.linalg.norm(project(a[use],fit)-b[use],axis=1))
+        if err>1.8 or not self.verify_patches(image,fit):return None
+        self.prior=fit
+        return project(self.shafts,fit).reshape(self.shafts.shape),int(use.sum()),float(err)
 
     def locate(self,frame):
+        self.local_support=0
+        self.method=""
+        if frame is None or frame.shape[:2]!=(1080,1920):return None
         gray=cv.cvtColor(frame,cv.COLOR_BGR2GRAY)
+        if self.keyframe is not None:
+            result=self.from_keyframe(gray)
+            if result is not None:
+                self.method="keyframe"
+                return result
+        if self.prior is not None:
+            result=self.follow(gray)
+            if result is not None:
+                self.method="tracked"
+                return result
+            self.prior=None
+        result=self.near_fit(gray)
+        if result is not None:
+            self.method="near"
+            return result
+        result=self.wide_fit(gray)
+        if result is not None:self.method="wide"
+        return result
+
+    def near_fit(self,gray):
         k1,d1=self.sift.detectAndCompute(gray,self.mask)
         if d1 is None or len(d1)<2:return None
         good=[m for m,n in self.bf.knnMatch(self.d0,d1,k=2) if m.distance<.74*n.distance]
@@ -120,7 +273,7 @@ class SideLocator:
         a=np.float32([self.k0[m.queryIdx].pt for m in good])
         b=np.float32([k1[m.trainIdx].pt for m in good])
         H,use=cv.findHomography(a,b,cv.RANSAC,3.)
-        if H is None or use.sum()<35 or use.mean()<.45:return None
+        if H is None or use.sum()<35 or use.mean()<.45 or not self.valid_geometry(H):return None
         valid=use.ravel().astype(bool)
         err=np.median(np.linalg.norm(project(a[valid],H)-b[valid],axis=1))
         if cv.contourArea(cv.convexHull(a[valid])) < 95_000 or err>2:return None

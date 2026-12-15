@@ -123,15 +123,18 @@ class Camera:
                 boxes,red,_=self.model.predict(img)
                 if at>=update:
                     registered,n=register(self.model.loc,self.view,img)
-                    update=at+1.6
+                    update=time.monotonic()+(.85 if self.view=="side" and registered is not None else 1.6)
                 vis=cv.resize(img,(960,540))
                 info="配准未通过 · 检查方向和机位"
                 if registered is not None:
                     info=f"已配准 · {n} 内点"
-                    pts=registered.mean(0) if self.view=="side" else registered
+                    pts=registered[0] if self.view=="side" else registered
                     for k,pt in enumerate(pts):
                         x,y=np.rint(pt*.5).astype(int)
                         color=(120,243,80) if k<COUNT else (20,167,254)
+                        if self.view=="side":
+                            base=tuple(np.rint(registered[1,k]*.5).astype(int))
+                            cv.line(vis,(x,y),base,color,1,cv.LINE_AA)
                         cv.circle(vis,(x,y),5 if k<COUNT else 3,color,2,cv.LINE_AA)
                         if k<COUNT:
                             for col,w in [((0,0,0),3),(color,1)]:

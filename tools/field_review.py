@@ -230,7 +230,14 @@ def run(files,out,models=None,live=False,notify=print):
     tracks=[Track(scan(files[v],out,models[v],notify)) for v in VIEWS]
     notify("根据工具运动估算两路相对时间")
     reader=Evidence(files)
-    try:data=evaluate(*tracks,models,reader,out,live,notify)
+    try:
+        # A fresh capture may have moved since preview. Bootstrap from its
+        # own first frame, before a hand can cover the workpiece.
+        anchor=models["side"].loc
+        anchor.prior=anchor.keyframe=None
+        first=reader("side",{0}).get(0)
+        if first is not None:anchor.locate(first)
+        data=evaluate(*tracks,models,reader,out,live,notify)
     finally:reader.close()
     if (out/"incomplete.txt").exists():data["incomplete"]=True
     report(data,out)
