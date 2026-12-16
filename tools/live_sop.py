@@ -1,32 +1,20 @@
 """Local streaming gate. Keep raw video writers independent of review load."""
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import queue
 import time
 from field_review import Model, register, cv, np, VIEWS
-from field_vision import associate, LABELS, COUNT
-
-def flash(img):
-    # Cheap proposal only. Re-check in the detected tool ROI before counting.
-    a=img[:950,250:1470]
-    mask=cv.inRange(a,(0,0,171),(139,109,255))
-    if cv.countNonZero(mask)<10:return None
-    y,x=np.nonzero(mask)
-    if len(x)>5000:return None
-    valid=a[y,x,2].astype('int16')-a[y,x,1]>85
-    x,y=x[valid],y[valid]
-    if len(x)<10:return None
-    cells=np.bincount((y//5)*250+x//5,minlength=250*190).reshape(190,250)
-    _,score,_,pos=cv.minMaxLoc(cv.boxFilter(cells.astype('float32'),-1,(3,3),normalize=False,borderType=cv.BORDER_CONSTANT))
-    return np.array(pos) if score>=10 else None
+from field_vision import associate, LABELS, COUNT, redness, movement
+from field_events import Piece, write_clip, atomic
 
 def align(side,top,at):
     # Compare changes in the two images over the same few seconds, allowing
     # for independent decode delays. No reliable peak means no green.
     s=np.asarray(side);t=np.asarray(top)
     if min(len(s),len(t))<36:return None
-    stop=min(at+.15,t[-1,0]-.42,s[-1,0])
-    start=max(stop-5,s[0,0],t[0,0]+.42)
+    stop=min(at+.65,t[-1,0]-.42,s[-1,0])
+    start=max(stop-6,s[0,0],t[0,0]+.42)
     if stop-start<1.2 or stop<at-.7:return None
     times=np.arange(start,stop,.04)
     a=np.interp(times,s[:,0],s[:,1])
@@ -37,7 +25,7 @@ def align(side,top,at):
     score=b@a/np.maximum(np.linalg.norm(b,axis=1)*np.linalg.norm(a),1e-6)
     k=int(score.argmax())
     if k in (0,len(score)-1) or score[k]<.40 or score[k]-score[abs(shifts-shifts[k])>.19].max()<.035:return None
-    return float(shifts[k])
+    return float(shifts[k]),round(float(score[k]),3)
 
 def window(buf,t):
     if not buf:return None
@@ -48,132 +36,459 @@ def window(buf,t):
            for a,b in zip(part,part[1:])):return None
     return [row[2] for row in part]
 
-def judge(models,frames):
-    boxes={};points={}
+
+def nearest(seq, at, tolerance=.05):
+    row = min(seq, key=lambda r:abs(r[0]-at), default=None)
+    return row if row is not None and abs(row[0]-at)<=tolerance else None
+
+
+def table_visible(view, img):
+    # Central regions of the green workbench in both fixed camera views.
+    # Neither lost registration nor a moving hand alone qualifies as removal.
+    # Stay inside the bench at the narrow end of the perspective view.
+    # The left edge includes the floor and a mouse in the current setup.
+    x,y,u,v = (750,240,1170,690) if view=="side" else (390,276,1500,678)
+    small=cv.resize(img[y:v,x:u],(90,48),interpolation=cv.INTER_AREA)
+    b,g,r=cv.split(small.astype(np.int16))
+    green=(g>24)&(g<155)&(g-r>7)&(g-b>2)
+    metal=(b>90)&(np.abs(g-r)<9)&(np.abs(g-b)<10)
+    return bool(min(q.mean() for q in np.hsplit(green,3))>.84 and metal.mean()<.035)
+
+
+class Changeover:
+    """Only verified empty table can end a round. Loss of vision suspends voting."""
+    def __init__(self):
+        self.waiting=True
+        self.hold=False
+        self.reset_proof()
+
+    def reset_proof(self):
+        self.empty={}
+        self.ready={}
+        self.images={}
+        self.last_sample={}
+
+    def fault(self):
+        self.reset_proof()
+        self.hold=not self.waiting
+
+    def table(self,v,at,img):
+        if self.waiting or at-self.last_sample.get(v,-1e9)<.09:return
+        self.last_sample[v]=at
+        if not table_visible(v,img):
+            self.empty.pop(v,None)
+            return
+        self.images[v]=img
+        start,last=self.empty.get(v,(at,at))
+        self.empty[v]=(start if 0<=at-last<.24 else at,at)
+        if len(self.empty)!=2:return
+        overlap=min(x[1] for x in self.empty.values())-max(x[0] for x in self.empty.values())
+        if overlap>=.90 and abs(self.empty["side"][1]-self.empty["top"][1])<.24:
+            self.waiting=True
+            self.hold=False
+            return "removed"
+
+    def pose(self,v,at,img,xy):
+        if not self.waiting and not self.hold:return
+        if xy is None or table_visible(v,img):
+            self.ready.pop(v,None)
+            return
+        pts=np.asarray(xy).reshape(-1,2)[:COUNT]
+        if not len(pts) or not np.isfinite(pts).all():return
+        start,last,anchor=self.ready.get(v,(at,at,pts))
+        if at-last>2.5 or at<last or np.max(np.linalg.norm(pts-anchor,axis=1))>12:
+            start,anchor=at,pts
+        self.ready[v]=(start,at,anchor)
+        self.images[v]=img
+        if len(self.ready)==2 and all(x[1]-x[0]>=.4 for x in self.ready.values()) and abs(
+                self.ready["side"][1]-self.ready["top"][1])<1.5:
+            result="loaded" if self.waiting else "resumed"
+            self.waiting=self.hold=False
+            return result
+
+
+_views=ThreadPoolExecutor(max_workers=2,thread_name_prefix="judge")
+
+def inspect_view(model,seq):
+    detections=[]
+    lights=0
+    for img in seq:
+        b,red,_=model.predict(img)
+        if len(b)!=1:return None
+        if red>=10:lights+=1
+        detections.append(b[0]*1.5)
+    return detections,lights
+
+def judge(models,frames,event,extra):
+    boxes={}
+    points={}
+    lights=0
+    results={v:_views.submit(inspect_view,models[v],frames[v]) for v in VIEWS}
     for v in VIEWS:
         seq=frames[v]
         m=models[v]
-        # Test centre first to cheaply reject background red.
-        detections=[None]*9
-        lights=0
-        for i in [4,3,5,2,6,1,7,0,8]:
-            b,red,_=m.predict(seq[i])
-            if len(b)!=1:return None,"工具框不唯一或缺失"
-            if v=="side":
-                if red>=10:lights+=1
-                if i==6 and not lights:return None,""
-            detections[i]=b[0]*1.5
-        if v=="side" and lights<3:return None,""
+        result=results[v].result()
+        if result is None:
+            for f in results.values():f.result()
+            return "工具框不唯一或缺失"
+        detections,count=result
+        if v=="side":lights=count
         boxes[v]=detections
-        xy,_=register(m.loc,v,seq[4])
-        if xy is None:return None,"该动作配准不足"
+        x,y,u,w=map(float,detections[4])
+        event[v+"rect"]=[x,y,u-x,w-y]
+        xy,n=register(m.loc,v,seq[4])
+        if xy is None:return "该动作配准不足"
+        event[v+"_inliers"]=int(n)
         points[v]=xy
     key,hits,votes=associate(points["side"],points["top"],boxes["side"],boxes["top"])
-    if key=="other":return None,"非目标点，未计入"
-    if key not in LABELS[:COUNT]:return None,"未停稳或位置不唯一"
-    return key,""
+    event["joint"]="|".join(LABELS[i] for i in hits)
+    event["votes"]=int(max(votes))
+    for v,xy in (("side",points["side"].mean(0)),("top",points["top"])):
+        event[v+"marks"]=[[LABELS[i],float(xy[i,0]),float(xy[i,1]),True] for i in hits]
+    if 0<lights<3:
+        for img in extra:
+            b,red,_=models["side"].predict(img)
+            if len(b)==1 and red>=10 and np.linalg.norm(b[0]*1.5-boxes["side"][4])<30:
+                lights+=1
+                if lights>=3:break
+    if lights<3:
+        return "工具灯信号偏弱，需人工核对"
+    if key=="other":
+        event.update(geometry=key,state="other")
+        return "非目标点，未计入"
+    if key not in LABELS[:COUNT]:
+        return "工具移动中" if max(map(movement,boxes.values()))>12 else "位置不唯一或支持不足"
+    event.update(geometry=key,state="hit")
+    return ""
+
+
+def evidence(start, center, buf, motion):
+    dt,cc=align(motion["side"],motion["top"],center) or (None,None)
+    targets={"side":center,"top":center+(dt or 0.)}
+    rows={v:nearest(buf[v],targets[v]) for v in VIEWS}
+    images={v:row[2] if row else None for v,row in rows.items()}
+    event=dict(state="unknown",geometry="unknown",joint="",votes=0,
+               offset_ms=None if dt is None else round(dt*1000),correlation=cc)
+    for v,row in rows.items():
+        event[v]=row[4] if row else None
+        event[v+"_ms"]=round((row[3]-start)*1000) if row else None
+    pairs=[]
+    for i in range(-22,23):
+        pair=[nearest(buf[v],targets[v]+i*.04,.031) for v in VIEWS]
+        pairs.append([row[2] if row else None for row in pair])
+    return event,images,pairs,targets
+
+
+def evaluate_event(models,event,targets,buf,strong):
+    center=targets["side"]
+    frames={v:window(buf[v],targets[v]) for v in VIEWS}
+    if event["offset_ms"] is None:
+        event["reason"]="对时不足，待确认"
+    elif any(x is None for x in frames.values()):
+        event["reason"]="画面不连续或在录制边界，待确认"
+    else:
+        extra=[r[2] for r in buf["side"] if r[0] in strong and abs(r[0]-center)<.29
+               and all(r[2] is not img for img in frames["side"])]
+        try:event["reason"]=judge(models,frames,event,extra)
+        except Exception as exc:event["reason"]="判定异常 "+type(exc).__name__
+
 
 class Live:
     def __init__(self):
         self.lock=threading.Lock()
-        self.tasks=queue.Queue(maxsize=2)
+        self.inputs=queue.Queue(maxsize=20)
+        self.tasks=queue.Queue()
+        self.archives=queue.Queue(maxsize=24)
+        self.feedback=queue.SimpleQueue()
+        self.slots=threading.BoundedSemaphore(3)
+        self.encoder=ThreadPoolExecutor(max_workers=1,thread_name_prefix="clip")
         self.models=None
-        self.reset()
-        self.inputs=queue.Queue(maxsize=14)
+        self.session=self.piece=None
+        self.number=0
+        self.last_at=0
+        self.last_packet={}
+        self.wait_gaps=[]
+        self.wait_issues=set()
+        self.warning=""
+        self.gap_count=0
+        self.change=Changeover()
+        self.clear(time.monotonic())
         threading.Thread(target=self.ingest,daemon=True).start()
+        threading.Thread(target=self.archive_worker,daemon=True).start()
         threading.Thread(target=self.worker,daemon=True).start()
 
-    def submit(self,v,img,at,pts):
-        try:self.inputs.put_nowait((v,img,at,pts))
-        except queue.Full:self.note="采集忙，未确认的点保持黄色"
+    def clear(self,at):
+        self.origin=at
+        self.checked=set()
+        self.gap_count=0
+        self.note="等待双路确认"
+        self.buffers={v:deque(maxlen=68) for v in VIEWS}
+        self.motion={v:deque(maxlen=180) for v in VIEWS}
+        self.previous={v:deque(maxlen=4) for v in VIEWS}
+        self.hint=None
+        self.hits=[]
+        self.pulse_until=0
+        self.pending=deque()
+        self.blocked=False
+
+    def start(self,session):
+        with self.lock:
+            if self.session:raise RuntimeError("已有任务正在运行")
+            self.clear(session.start)
+            self.change=Changeover()
+            self.warning=""
+            self.session=session
+            self.piece=None
+            self.number=0
+            self.last_at=session.start
+            self.last_packet={}
+            self.offsets={}
+            self.wait_gaps=[]
+            self.wait_issues=set()
+            self.note="等待工件放稳，双路配准后自动开轮"
+
+    def finish_piece(self,reason,at,images=None):
+        if self.session and self.piece:
+            self.dispatch()
+            self.tasks.put(("close",self.piece,reason,at,images))
+
+    def stop(self,incomplete=False,reason="停止归档"):
+        done=threading.Event()
+        self.inputs.put((done,incomplete,reason))
+        return done
+
+    def observe(self,v,at,img,boxes,pose,registered_now):
+        with self.lock:
+            if not self.session or at<self.origin:return
+            if registered_now:
+                action=self.change.pose(v,at,img,pose)
+                if action:
+                    stamp=max(at,self.last_at)
+                    if action=="loaded":
+                        self.number+=1
+                        self.clear(stamp)
+                        self.warning=""
+                        self.piece=Piece(self.session,self.number,stamp)
+                        self.piece.gaps.extend(self.wait_gaps)
+                        self.piece.issues.update(self.wait_issues)
+                        self.gap_count=len(self.wait_gaps)
+                        self.wait_gaps.clear()
+                        self.wait_issues.clear()
+                        self.tasks.put(("open",self.piece,stamp,self.change.images.copy()))
+                    else:self.note="双路恢复，延续本轮"
+                    self.change.reset_proof()
+            if v=="side" and self.piece:
+                self.hint=(at,boxes[0]*1.5) if len(boxes) else None
+
+    def fault(self,v,at,text):
+        with self.lock:
+            if not self.session:return
+            self._suspend(at)
+            self.problem(text)
+            self.offsets.clear()
+            self.last_packet.clear()
+            self.session.log("interruption",at,view=v,reason=text,number=self.number)
+
+    def _suspend(self,at):
+        self.change.fault()
+        self.origin=max(self.origin,at)
+        if self.piece:self.dispatch()
+        self.hint=None
+        self.blocked=False
+        for buf in (self.motion,self.previous,self.buffers):
+            for seq in buf.values():seq.clear()
+
+    def submit(self,v,img,at,pts,index=None):
+        try:self.inputs.put_nowait((v,img,at,pts,index))
+        except queue.Full:self.fault(v,at,"采集队列满，需复核原片")
+
+    def problem(self,text):
+        self.warning=text
+        if self.piece:self.tasks.put(("issue",self.piece,text))
+        else:self.wait_issues.add(text)
 
     def ingest(self):
         while True:
             packet=self.inputs.get()
-            try:self.feed(*packet)
-            except Exception:self.note="实时分析异常，未确认的点保持黄色"
+            try:
+                if len(packet)==3:
+                    done,incomplete,reason=packet
+                    with self.lock:
+                        if incomplete:self.problem("录制中断")
+                        self.finish_piece("中断归档" if incomplete else reason,self.last_at)
+                        self.session=None
+                        self.buffers={v:deque() for v in VIEWS}
+                        self.tasks.put(("done",done))
+                else:self.feed(*packet)
+            except Exception:self.problem("实时分析异常，需复核原片")
+            finally:self.inputs.task_done()
 
-    def reset(self):
-        with self.lock:
-            self.generation=getattr(self,'generation',0)+1
-            self.origin=time.monotonic()
-            self.checked=set()
-            self.note="等待双路确认"
-            self.buffers={v:deque(maxlen=48) for v in VIEWS}
-            self.motion={v:deque(maxlen=165) for v in VIEWS}
-            self.previous={v:deque(maxlen=4) for v in VIEWS}
-            self.offsets={v:deque(maxlen=75) for v in VIEWS}
-            self.hits=deque(maxlen=12)
-            self.pending=None
-            self.cooldown=0
-            self.waiting=False
-
-    def feed(self,v,img,at,pts):
+    def feed(self,v,img,arrival,pts,index):
+        if not self.session:return
         small=cv.cvtColor(cv.resize(img,(224,126)),cv.COLOR_BGR2GRAY)
-        loc=flash(img) if v=="side" else None
+        small=small[3:100,48:146] if v=="side" else small[15:105,4:217]
         with self.lock:
-            if at<self.origin:return
-            buf=self.buffers[v]
+            if not self.session or arrival<self.origin:return
+            self.last_at=max(self.last_at,arrival)
+            at=arrival
             if pts>0:
-                self.offsets[v].append(at-pts/1000)
-                at=pts/1000+float(np.median(self.offsets[v]))
-                if buf and at<=buf[-1][0]:
-                    self.offsets[v].clear()
-                    buf.clear()
-                    self.motion[v].clear()
-                    self.previous[v].clear()
-                    self.hits.clear()
-                    self.pending=None
-                    self.waiting=False
-            if buf and at-buf[-1][0]>.35:
-                self.pending=None;self.hits.clear()
-                self.waiting=False
-                self.motion[v].clear();self.previous[v].clear()
-                buf.clear()
-            buf.append((at,pts,img))
+                at=pts/1000+self.offsets.setdefault(v,arrival-pts/1000)
+            if v in self.last_packet:
+                last,last_pts,last_at=self.last_packet[v]
+                gap=pts-last_pts if pts>0 and last_pts>0 else (arrival-last)*1000
+                if not 0<gap<=75 or arrival-last>.65 or at<=last_at:
+                    self._suspend(arrival)
+                    self.gap_count+=1
+                    bounds=[v,round((last_at-self.session.start)*1000),round((at-self.session.start)*1000)]
+                    issue=("侧视" if v=="side" else "俯视")+f"源时间跳变 {round(gap)} ms"
+                    self.session.log("gap",arrival,view=v,number=self.piece.number if self.piece else None,bounds=bounds)
+                    if self.piece:self.tasks.put(("gap",self.piece,bounds,issue))
+                    else:
+                        self.wait_gaps.append(bounds)
+                        self.wait_issues.add("上件期间"+issue)
+                    if gap<=0 or at<=last_at:
+                        self.offsets.pop(v,None)
+                        at=arrival
+            self.last_packet[v]=(arrival,pts,at)
+            if self.change.table(v,at,img)=="removed":
+                self.finish_piece("离台归档",arrival,self.change.images.copy())
+                self.piece=None
+                self.change.reset_proof()
+                self.clear(arrival)
+                self.note="上一轮已离台，等待下件放稳"
+                return
+            if not self.piece:return
+            buf=self.buffers[v]
+            buf.append((at,pts,img,arrival,index))
             prev=self.previous[v]
             if prev:self.motion[v].append((at,float(np.minimum(cv.absdiff(small,prev[0]),65).mean())))
             prev.append(small)
-            if v!="side":return
-            if loc is not None and at>=self.cooldown and not self.waiting:
-                self.hits.append((at,loc))
-                near=[u for u,p in self.hits if at-u<.22 and np.linalg.norm(p-loc)<3.5]
-                if len(near)>=3 and self.pending is None:
-                    self.pending=at+.075
-                    self.waiting=True
-            if self.pending is None or at<self.pending+.62:return
-            center=self.pending
-            self.pending=None
-            self.hits.clear()
-            self.waiting=False
-            self.cooldown=center+.35
-            item=(self.generation,center,{k:list(a) for k,a in self.buffers.items()},
-                  {k:list(a) for k,a in self.motion.items()})
-            try:self.tasks.put_nowait(item)
-            except queue.Full:self.note="实时处理繁忙，请复核本轮录像"
+            if v!="side":
+                # Different decoder backlogs can put top PTS well ahead of
+                # side even while both cameras are delivering frames normally.
+                if self.side_stalled(arrival):
+                    if self.hits and at-self.hits[-1][0]>.5:self.queue_light()
+                    if self.pending:self.dispatch(flush=False,clock=at)
+                return
+            hint=self.hint
+            red=redness(img,hint[1]) if hint and -.1<=arrival-hint[0]<.65 else 0
+            if self.hits and at-self.hits[-1][0]>.28:
+                self.queue_light()
+            if red>=3:
+                if not self.blocked:self.hits.append((at,red))
+                self.last_light=at
+                if len(self.hits)==3:self.pulse_until=time.monotonic()+2.5
+            elif at-getattr(self,"last_light",0)>.28:
+                self.blocked=False
+            if self.hits and self.hits[-1][0]-self.hits[0][0]>=1.1:
+                self.blocked=True
+                self.queue_light()
+            self.dispatch(flush=False,clock=at)
+
+    def side_stalled(self,arrival):
+        side=self.last_packet.get("side")
+        return side is not None and arrival-side[0]>.35
+
+    def center(self):
+        bright=[t for t,r in self.hits if r>=10]
+        times=bright if len(bright)>=3 else [t for t,r in self.hits]
+        return times[len(times)//2],set(bright)
+
+    def queue_light(self):
+        if len(self.hits)>=3:self.pending.append((*self.center(),self.change.hold))
+        self.hits.clear()
+
+    def dispatch(self,flush=True,clock=None):
+        if flush:self.queue_light()
+        while self.pending and self.piece:
+            if not flush and clock-self.pending[0][0]<1.0:break
+            center,strong,suspended=self.pending.popleft()
+            if self.slots.acquire(blocking=False):
+                self.tasks.put(("event",self.piece,center,strong,suspended,
+                                {k:list(a) for k,a in self.buffers.items()},
+                                {k:list(a) for k,a in self.motion.items()}))
+            else:self.problem("分析积压，缺少动作证据，请复核原片")
 
     def worker(self):
         while True:
-            generation,at,buf,motion=self.tasks.get()
-            if generation!=self.generation:continue
+            job=self.tasks.get()
+            kind,piece,*args=job
             try:
-                dt=align(motion["side"],motion["top"],at)
-                key=None
-                note="对时不足，待确认"
-                if dt is not None:
-                    frames=dict(side=window(buf["side"],at),top=window(buf["top"],at+dt))
-                    if any(a is None for a in frames.values()):note="画面不连续，待确认"
-                    else:
+                if kind=="event":
+                    self.process(piece,*args)
+                else:
+                    self.archives.put(job)
+                    if kind=="open":
                         if self.models is None:self.models={v:Model(v) for v in VIEWS}
-                        key,note=judge(self.models,frames)
-                with self.lock:
-                    if generation!=self.generation:continue
-                    if key:
-                        self.note=key+("  已确认过，不重复计数" if key in self.checked else "  双路确认")
-                        self.checked.add(key)
-                    elif note:self.note=note
+                        loc=self.models["side"].loc
+                        loc.prior=loc.keyframe=None
             except Exception as exc:
-                if generation==self.generation:self.note="复核失败 · "+type(exc).__name__
+                if kind=="event":self.slots.release()
+                self.problem("判定异常，请复核 · "+type(exc).__name__)
             finally:
-                buf.clear()
-                frames=None
+                job=args=None
+                self.tasks.task_done()
+
+    def archive_worker(self):
+        while True:
+            job=self.archives.get()
+            try:
+                kind,piece,*args=job
+                if kind=="done":
+                    piece.set()
+                    continue
+                if kind in ("open","close"):
+                    at,images=args[-2:]
+                    if kind=="close":
+                        piece.status=args[0]
+                        piece.end=piece.session.stamp(at)
+                    if images:
+                        piece.out.mkdir(exist_ok=True)
+                        stem="start" if kind=="open" else "end"
+                        for view,img in images.items():
+                            atomic(piece.out/(stem+"-"+view+".jpg"),cv.imencode(".jpg",img)[1].tobytes())
+                    piece.session.log(kind,at,number=piece.number,checked=sorted(piece.checked),status=piece.status)
+                    piece.publish()
+                elif kind=="issue":
+                    piece.issues.add(args[0])
+                    piece.publish()
+                elif kind=="gap":
+                    piece.gaps.append(args[0])
+                    piece.issues.add(args[1])
+                    if len(piece.gaps)<=5:piece.publish()
+                elif kind=="event":
+                    self.persist(piece,*args)
+            except Exception as exc:
+                self.warning="证据处理异常，请检查记录目录 · "+type(exc).__name__
+            finally:
+                if job[0]=="event":self.slots.release()
+                job=args=None
+                self.archives.task_done()
+
+    def process(self,piece,at,strong,suspended,buf,motion):
+        event,images,pairs,targets=evidence(piece.session.start,at,buf,motion)
+        event["time"]=piece.session.stamp(at)
+        if suspended:event["reason"]="信号恢复后未完成稳定配准，待复核"
+        else:evaluate_event(self.models,event,targets,buf,strong)
+        key=event["geometry"]
+        if event["state"]=="hit" and key in piece.decided:event["state"]="repeat"
+        good=piece.decided.copy()
+        if event["state"]=="hit":good.add(key)
+        # Only a compact decision record is on the critical path.
+        piece.session.log("action",at,number=piece.number,checked=sorted(good),
+                          state=event["state"],point=event["joint"],reason=event["reason"])
+        piece.decided=good
+        with self.lock:
+            if self.piece is piece:
+                self.checked=good.copy()
+                self.pulse_until=0
+                self.note=event["reason"] or key+(" 已确认过，不重复计数" if event["state"]=="repeat" else " 双路确认")
+                self.feedback.put((piece,event["state"]))
+        self.archives.put(("event",piece,event,images,pairs))
+
+    def persist(self,piece,event,images,pairs):
+        path=piece.screenshots(event,images)
+        clip=self.encoder.submit(write_clip,path,pairs)
+        piece.save(event)
+        piece.complete_clip(event,path,clip)
+        if "片段写入失败" in piece.issues:self.warning="片段写入失败，请检查记录目录"

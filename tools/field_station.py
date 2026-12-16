@@ -1,6 +1,7 @@
 """Windows, local-only dual RTSP preview and evidence capture."""
 import csv
 import ipaddress
+import json
 import os
 from pathlib import Path
 import queue
@@ -13,11 +14,73 @@ from urllib.parse import quote
 import webbrowser
 
 from field_review import CFG, COUNT, HOME, Model, VIEWS, cv, folder, np, register, resize, run
-from field_vision import LABELS
+from field_vision import CAL, LABELS
 import field_secret
 from live_sop import Live
+from field_events import Session, atomic
+from datetime import datetime
+import argparse
 
 TITLES={"side":"侧视","top":"俯视"}
+
+def point_colors(ok):
+    return ("#158353","#ffffff") if ok else ("#ffda67","#463511")
+
+class StudPlan(tk.Canvas):
+    """Display the private CAD reference in the same orientation as B_top."""
+    def __init__(self,parent):
+        super().__init__(parent,bg="#0b1925",highlightthickness=0)
+        self.source=None
+        self.size=None
+        self.good=None
+        try:
+            points=json.loads((CAL/"production.json").read_text(encoding="utf-8-sig"))
+            img=cv.imdecode(np.fromfile(CAL/"production.png",dtype=np.uint8),cv.IMREAD_COLOR)
+            if img is None or set(points)!=set(LABELS[:COUNT]):return
+            h,w=img.shape[:2]
+            self.positions={}
+            for code,(x,y) in points.items():
+                if not (0<=x<w and 0<=y<h):return
+                self.positions[code]=((w-1-x)/w,(h-1-y)/h)
+            self.source=cv.rotate(img,cv.ROTATE_180)
+        except (OSError,ValueError,TypeError,cv.error):
+            return
+
+    def draw(self,good):
+        width,height=self.winfo_width(),self.winfo_height()
+        if width<100 or height<80 or self.source is None:return
+        if self.size==(width,height) and self.good==good:return
+        if self.size!=(width,height):
+            self.size=(width,height)
+            h,w=self.source.shape[:2]
+            scale=min(width/w,(height-12)/h)
+            self.w,self.h=round(w*scale),round(h*scale)
+            resized=cv.resize(self.source,(self.w,self.h),interpolation=cv.INTER_AREA)
+            self.photo=tk.PhotoImage(data=cv.imencode(".ppm",resized)[1].tobytes(),format="PPM")
+            self.delete("all")
+            self.create_image(width/2,height/2,image=self.photo)
+        self.good=good
+        self.delete("marker")
+        s=max(11,min(23,round(self.w/45)))
+        dark="#091925"
+        for code,(u,v) in self.positions.items():
+            x=width/2+(u-.5)*self.w
+            y=height/2+(v-.5)*self.h
+            bg,fg=point_colors(code in good)
+            dx,dy=(0,-2) if v<.5 else (0,2)
+            if code=="P09":dx,dy=2.6,.8
+            if code=="P06":dx,dy=2.6,-.6
+            if code=="P07":dx,dy=-2.5,1
+            a=x+s*dx
+            b=max(s,min(height-s,y+s*dy))
+            self.create_line(x,y,a,b,fill=dark,width=4,tags="marker")
+            self.create_line(x,y,a,b,fill=bg,width=2,tags="marker")
+            r=s*.48
+            self.create_oval(x-r,y-r,x+r,y+r,fill=bg,outline=dark,width=2,tags="marker")
+            self.create_oval(x-2,y-2,x+2,y+2,fill=fg,outline="",tags="marker")
+            self.create_rectangle(a-1.23*s,b-.73*s,a+1.23*s,b+.73*s,
+                                  fill=bg,outline=dark,width=2,tags="marker")
+            self.create_text(a,b,text=code,font=("Consolas",-s,"bold"),fill=fg,tags="marker")
 
 def endpoint(host,channel,user,pwd):
     ip=ipaddress.IPv4Address(host.strip())
@@ -38,18 +101,41 @@ class Recorder:
         self.clock=csv.writer(self.handle)
         self.clock.writerow(["ms","source_ms"])
         self.frames=0
+        self.pending=queue.Queue(maxsize=24)
+        self.failure=None
+        self.thread=threading.Thread(target=self.encode,daemon=True,name="record-"+view)
+        self.thread.start()
 
     def write(self,frame,now,pts):
-        self.video.write(frame)
-        self.clock.writerow([round((now-self.start)*1000,3),round(pts,3)])
+        if self.failure:raise OSError("录像写入失败") from self.failure
+        try:self.pending.put_nowait((frame,now,pts))
+        except queue.Full:raise OSError("录像积压超过缓存")
         self.frames+=1
-        if self.frames%25==0:
-            self.handle.flush()
-            if shutil.disk_usage(self.out).free<600*1024**2: raise OSError("磁盘空间不足")
+
+    def encode(self):
+        count=0
+        try:
+            while True:
+                item=self.pending.get()
+                if item is None:break
+                frame,now,pts=item
+                self.video.write(frame)
+                self.clock.writerow([round((now-self.start)*1000,3),round(pts,3)])
+                count+=1
+                if count%25==0:
+                    self.handle.flush()
+                    if shutil.disk_usage(self.out).free<600*1024**2:raise OSError("磁盘空间不足")
+        except Exception as exc:self.failure=exc
+        finally:
+            self.video.release()
+            self.handle.close()
 
     def close(self):
-        self.video.release()
-        self.handle.close()
+        while self.thread.is_alive():
+            try:self.pending.put(None,timeout=.1);break
+            except queue.Full:continue
+        self.thread.join()
+        if self.failure:raise OSError("录像未完整保存") from self.failure
 
 class Camera:
     def __init__(self,view,source,stop,ui,model):
@@ -61,7 +147,12 @@ class Camera:
         self.live=None
         self.last=0
         self.fps=0
+        self.delay=0
+        self.clock_base=None
         self.preview=None
+        self.update=0
+        self.registered=None
+        self.inliers=0
         self.worker=threading.Thread(target=self.capture,args=(source,),daemon=True)
         self.annotator=threading.Thread(target=self.paint,daemon=True)
 
@@ -72,10 +163,31 @@ class Camera:
     def finish(self):
         with self.lock:
             if self.writer:
-                self.writer.close()
-                self.writer=None
+                writer,self.writer=self.writer,None
+                try:writer.close()
+                except OSError:self.live.problem(TITLES[self.view]+"录像未完整保存")
 
     def capture(self,source):
+        try:
+            while not self.stop.is_set():
+                self.error=""
+                self.read_stream(source)
+                if self.stop.is_set():break
+                self.live.fault(self.view,time.monotonic(),TITLES[self.view]+"中断，需复核")
+                self.last=0
+                self.preview=self.latest=None
+                self.clock_base=None
+                self.delay=0
+                self.update=0
+                self.ui.put(("text",TITLES[self.view]+"信号中断，保留本轮并自动重连"))
+                if self.stop.wait(2):break
+        except Exception:
+            if not self.stop.is_set():
+                self.ui.put(("error",TITLES[self.view]+"采集或磁盘写入失败，请检查"))
+                self.stop.set()
+        finally:self.finish()
+
+    def read_stream(self,source):
         cap=None
         try:
             cap=cv.VideoCapture(source,cv.CAP_FFMPEG,[cv.CAP_PROP_OPEN_TIMEOUT_MSEC,6000,
@@ -84,13 +196,11 @@ class Camera:
                 self.error="连接失败，请检查网线、IP、通道和共用凭据"
                 return
             if cap.get(3)*9!=cap.get(4)*16:
-                self.error="请使用原始 16:9 画面"
-                return
+                raise ValueError("请使用原始 16:9 画面")
             self.fps=cap.get(cv.CAP_PROP_FPS)
             self.shape=(round(cap.get(3)),round(cap.get(4)))
             if not 24<=self.fps<=26:
-                self.error="相机须为 25 fps，当前 %.1f"%self.fps
-                return
+                raise ValueError("相机须为 25 fps")
             while not self.stop.is_set():
                 ok,raw=cap.read()
                 now=time.monotonic()
@@ -102,64 +212,134 @@ class Camera:
                 self.last=now
                 self.latest=(frame,now)
                 pts=cap.get(cv.CAP_PROP_POS_MSEC)
+                if pts>0:
+                    offset=now-pts/1000
+                    self.clock_base=offset if self.clock_base is None else min(self.clock_base,offset)
+                    self.delay=offset-self.clock_base
                 with self.lock:
-                    if self.writer and now>=self.writer.start:self.writer.write(frame,now,pts)
-                if self.live:
-                    try:self.live.submit(self.view,frame,now,pts)
-                    except Exception:
-                        self.live.note="实时判定异常，录像继续"
-                        self.live=None
-        except Exception:
-            self.error="连接、解码或磁盘写入失败"
+                    index=None
+                    if self.writer and now>=self.writer.start:
+                        index=self.writer.frames
+                        try:self.writer.write(frame,now,pts)
+                        except OSError:
+                            writer,self.writer=self.writer,None
+                            index=None
+                            self.live.problem(TITLES[self.view]+"录像异常，保留实时检测，请复核")
+                            threading.Thread(target=self.drain,args=(writer,),daemon=True).start()
+                    if self.live and not self.stop.is_set():
+                        self.live.submit(self.view,frame,now,pts,index)
         finally:
-            if self.error and not self.stop.is_set():
-                self.ui.put(("error",TITLES[self.view]+" · "+self.error))
-                self.stop.set()
-            self.finish()
             if cap is not None:cap.release()
 
+    def drain(self,writer):
+        try:writer.close()
+        except OSError:pass
+
     def paint(self):
-        update=0
-        registered=None
         stamp=0
         try:
-            while not self.stop.wait(.045):
+            while not self.stop.wait(.12 if self.delay>.65 else .065):
                 if self.latest is None:continue
                 img,at=self.latest
                 if at==stamp:continue
                 stamp=at
-                boxes,red,_=self.model.predict(img)
-                if at>=update:
-                    registered,n=register(self.model.loc,self.view,img)
-                    update=time.monotonic()+(.85 if self.view=="side" and registered is not None else 1.6)
-                vis=cv.resize(img,(960,540))
-                info="配准未通过 · 检查方向和机位"
-                if registered is not None:
-                    info=f"已配准 · {n} 内点"
-                    pts=registered[0] if self.view=="side" else registered
-                    for k,pt in enumerate(pts):
-                        x,y=np.rint(pt*.5).astype(int)
-                        color=(70,216,255) if k<COUNT else (150,138,133)
-                        if k<COUNT and self.live and LABELS[k] in self.live.checked:color=(105,240,73)
-                        if self.view=="side":
-                            base=tuple(np.rint(registered[1,k]*.5).astype(int))
-                            cv.line(vis,(x,y),base,color,1,cv.LINE_AA)
-                        cv.circle(vis,(x,y),5 if k<COUNT else 3,color,2,cv.LINE_AA)
-                        if k<COUNT:
-                            for col,w in [((0,0,0),3),(color,1)]:
-                                cv.putText(vis,LABELS[k],(x+5,y-5),cv.FONT_HERSHEY_SIMPLEX,.48,col,w,cv.LINE_AA)
-                for x,y,u,v in np.rint(boxes*.75).astype(int):
-                    cv.rectangle(vis,(x,y),(u,v),(255,214,40),2)
-                if self.view=="side":info+="   ·   "+("有红光" if red>=10 else "未见红光")
-                self.preview=(vis,f"{self.shape[0]} × {self.shape[1]}  ·  工具框 {len(boxes)}  ·  "+info,at)
+                self.annotate(img,at)
         except Exception:
-            self.ui.put(("error",TITLES[self.view]+"预览推理异常，请检查模型与标定文件"))
-            self.stop.set()
+            if not self.stop.is_set():
+                self.ui.put(("error",TITLES[self.view]+"预览推理异常，请检查标定文件"))
+                self.stop.set()
+
+    def annotate(self,img,at):
+        boxes,red,_=self.model.predict(img)
+        fresh=at>=self.update
+        if fresh:
+            self.registered,self.inliers=register(self.model.loc,self.view,img)
+            delay=2.5 if self.registered is not None else .8
+            if self.delay>.65:delay*=2
+            self.update=at+(.45 if self.live.change.waiting or self.live.change.hold else delay)
+        registered,n=self.registered,self.inliers
+        if self.stop.is_set():return
+        self.live.observe(self.view,at,img,boxes,registered,fresh)
+        vis=cv.resize(img,(960,540))
+        info="配准未通过 · 检查方向和机位"
+        if registered is not None:
+            info=f"已配准 · {n} 内点"
+            pts=registered[0] if self.view=="side" else registered
+            for k,pt in enumerate(pts):
+                x,y=np.rint(pt*.5).astype(int)
+                color=(70,216,255) if k<COUNT else (150,138,133)
+                if k<COUNT and self.live and LABELS[k] in self.live.checked:color=(105,240,73)
+                if self.view=="side":
+                    base=tuple(np.rint(registered[1,k]*.5).astype(int))
+                    cv.line(vis,(x,y),base,color,1,cv.LINE_AA)
+                cv.circle(vis,(x,y),5 if k<COUNT else 3,color,2,cv.LINE_AA)
+                if k<COUNT:
+                    for col,w in [((0,0,0),3),(color,1)]:
+                        cv.putText(vis,LABELS[k],(x+5,y-5),cv.FONT_HERSHEY_SIMPLEX,.48,col,w,cv.LINE_AA)
+        for x,y,u,v in np.rint(boxes*.75).astype(int):
+            cv.rectangle(vis,(x,y),(u,v),(255,214,40),2)
+        if self.view=="side":info+="   ·   "+("有红光" if red>=10 else "未见红光")
+        self.preview=(vis,f"{self.shape[0]} × {self.shape[1]}  ·  工具框 {len(boxes)}  ·  "+info,at)
+
+
+def history():
+    # Static files are readable even when the workstation is busy or shut down.
+    rows=[]
+    for path in sorted(HOME.glob("*/review.html"),reverse=True):
+        folder_name=path.parent.name
+        if not folder_name.replace("-","").isascii() or not folder_name.replace("-","").isalnum():continue
+        count=len(list(path.parent.glob("piece-*/summary.json")))
+        label={"production":"现场生产","replay":"录像回放","live":"历史留证","capture":"历史录像"}.get(folder_name[23:])
+        if not label:continue
+        stamp=datetime.strptime(folder_name[:15],"%Y%m%d-%H%M%S").strftime("%Y-%m-%d　%H:%M:%S")
+        rows.append(f'<a href="{folder_name}/review.html">{stamp}　{label}　{str(count)+" 轮" if count else "记录"}</a>')
+    target=HOME/"history.html"
+    atomic(target,'<!doctype html><meta charset="utf-8"><title>BR-SOP 复核</title>'
+           '<style>body{margin:4%;font:18px/2 Microsoft YaHei;background:#eef3f6;color:#123}'
+           'a{display:block;padding:12px 20px;margin:8px;background:white;color:#06695e}</style>'
+           '<h1>BR-SOP　轮次复核</h1>按班次启动时间排列。选择班次，查看每轮双路截图和动作片段。'+"".join(rows))
+    webbrowser.open(target.as_uri())
+
+
+def replay_frames(folder):
+    # The PTS clocks start at different origins. Anchor each to its first
+    # received frame and retain every jump. No scan caches or old decisions.
+    streams={}
+    try:
+        clocks={}
+        for v in VIEWS:
+            cap=cv.VideoCapture(str(folder/(v+".mp4")),cv.CAP_FFMPEG,[cv.CAP_PROP_N_THREADS,2])
+            streams[v]=cap
+            if not cap.isOpened() or not 24<=cap.get(5)<=26 or cap.get(3)*9!=cap.get(4)*16:
+                raise ValueError("回放需要原始双路 25 fps 录像")
+            with (folder/(v+"_clock.csv")).open(encoding="utf-8-sig") as f:
+                rows=list(csv.DictReader(f))
+            if not rows:raise ValueError("录像缺少采集时间")
+            pts=np.array([float(r["source_ms"]) for r in rows])
+            arrival=np.array([float(r["ms"]) for r in rows])
+            # Some RTSP decoders report zero for both the initial and next frame.
+            if len(pts)>2 and pts[0]==pts[1]==0 and 35<=pts[2]<=45:
+                pts[0]=-40.
+            if not np.isfinite(pts).all() or not np.all(np.diff(pts)>0):
+                raise ValueError("源时间戳不可用，无法验证换件")
+            clocks[v]=(pts-pts[0]+arrival[0],pts-pts[0]+1)
+        for ms,v,i in sorted((ms,v,i) for v in VIEWS for i,ms in enumerate(clocks[v][0])):
+            ok,raw=streams[v].read()
+            if not ok:raise ValueError("录像提前结束，保留未完成轮次")
+            yield v,resize(raw),float(ms)*.001,float(clocks[v][1][i]),i
+        if any(c.grab() for c in streams.values()):raise ValueError("时间记录短于视频")
+    finally:
+        for cap in streams.values():cap.release()
+
 
 class App:
-    def __init__(self,root):
+    def __init__(self,root,replay=None,accept=False):
+        self.replay=replay
+        self.accept=accept
+        self.audit_view=None
+        self.session=None
         self.root=root
-        root.title("双机位现场验证   /   本机内部使用")
+        root.title("BR-SOP   /   生产检测 · 双路留证")
         root.geometry("1240x750")
         root.minsize(980,650)
         root.configure(bg="#eef2f5")
@@ -179,12 +359,12 @@ class App:
         self.images={}
         self.live=Live()
         self.tiles=[]
-        self.round_no=1
+        self.finishing=None
         try:user,pwd=field_secret.load()
         except Exception:user,pwd="",""
         self.remember=tk.BooleanVar(value=bool(pwd))
         self.inputs={k:tk.StringVar(value=v) for k,v in dict(side=CFG.get("side_ip",""),top=CFG.get("top_ip",""),
-                      user=user,pwd=pwd,channel="101").items()}
+                      user=user,pwd=pwd,channel="102").items()}
         self.widgets=[]
         HOME.mkdir(exist_ok=True,parents=True)
         self.setup()
@@ -209,9 +389,15 @@ class App:
         def btn(f,t,cmd,style="TButton"):
             b=ttk.Button(f,text=t,command=cmd,style=style);b.pack(side="left",padx=4,pady=5);return b
         bar=row(pad=12)
-        lab(bar,"SOP  /  实时验证",font=("Microsoft YaHei UI",18,"bold"))
+        lab(bar,"BR-SOP  /  生产检测",font=("Microsoft YaHei UI",18,"bold"))
         lab(bar,"反向件   ·   双路视觉确认   ·   不控制产线")
         btn(bar,"相机设置",self.toggle_settings)
+        self.show_side=tk.BooleanVar(value=False)
+        self.sound=tk.BooleanVar(value=True)
+        tk.Checkbutton(bar,text="提示音",variable=self.sound,bg=bar.cget("bg")).pack(side="left")
+        toggle=tk.Checkbutton(bar,text="显示侧视画面",variable=self.show_side,
+                              command=self.switch_left,bg=bar.cget("bg"),fg="#203749")
+        toggle.pack(side="left",padx=8)
         tk.Label(bar,textvariable=self.clock,fg="#9c321b",font=("Consolas",15,"bold"),bg="#eef2f5").pack(side="right")
         f=row("white",2)
         self.settings=f
@@ -228,24 +414,30 @@ class App:
         self.widgets.append(btn(f,"清除",self.forget))
         f=row(pad=4)
         self.controls=f
-        self.connect=btn(f,"连接两台相机",self.connect_pair,"Main.TButton")
-        self.close=btn(f,"断开",self.disconnect)
-        self.record=btn(f,"开始录制",self.begin,"Main.TButton")
-        self.analyze=btn(f,"停止并复核",self.end,"Stop.TButton")
-        self.import_btn=btn(f,"复核已有录像",self.import_files)
-        self.review=btn(f,"打开报告",self.open)
+        self.connect=btn(f,"开始",self.start,"Main.TButton")
+        self.close=btn(f,"结束班次",self.end,"Stop.TButton")
+        self.review=btn(f,"本班复核",self.open)
+        btn(f,"历史复核",history)
         btn(f,"记录目录",lambda:os.startfile(self.out or HOME))
-        btn(f,"新一件 · 清零",self.new_round,"Main.TButton")
+        self.choose=btn(f,"选择回放" if not self.replay else "切回相机",self.select_source)
+        self.source=lab(f,"本机双路相机" if not self.replay else "离线回放 · "+self.replay.name,fg="#06695e")
         box=tk.Frame(self.root,bg="#eef2f5");box.pack(padx=18,fill="both",expand=True)
         box.grid_rowconfigure(0,weight=1)
         for i,v in enumerate(VIEWS):
             box.grid_columnconfigure(i,weight=1,uniform="equal")
             a=tk.Frame(box,bg="#102334");a.grid(row=0,column=i,sticky="nsew",padx=3)
             a.pack_propagate(False)
-            tk.Label(a,text=TITLES[v],font=("Microsoft YaHei UI",12,"bold"),fg="#9bedde",bg="#102334",anchor="w").pack(fill="x",padx=12,pady=5)
+            heading=tk.Label(a,text=TITLES[v],font=("Microsoft YaHei UI",12,"bold"),fg="#9bedde",bg="#102334",anchor="w")
+            heading.pack(fill="x",padx=12,pady=5)
+            if v=="side":self.left_heading=heading
             tk.Label(a,textvariable=self.status[v],bg="#102334",fg="white",anchor="w").pack(side="bottom",fill="x",pady=7,padx=12)
             self.images[v]=tk.Label(a,bg="#0b1925",fg="#9cb3c1",text="等待连接")
             self.images[v].pack(expand=True,fill="both")
+        self.plan=StudPlan(self.images["side"])
+        if self.plan.source is None:
+            self.show_side.set(True)
+            toggle.config(state="disabled",text="点位图不可用")
+        self.switch_left()
         footer=tk.Frame(self.root,bg="#eef2f5")
         footer.pack(fill="x",side="bottom",padx=20,pady=10)
         title=tk.Frame(footer,bg="#eef2f5");title.pack(fill="x",pady=(0,8))
@@ -263,35 +455,58 @@ class App:
             self.tiles.append((cell,num,state))
         tk.Label(footer,textvariable=self.msg,fg="#153c52",bg="#eef2f5",anchor="w",pady=6).pack(fill="x")
 
+    def switch_left(self):
+        if self.show_side.get():
+            self.plan.place_forget()
+            self.updated.pop("side",None)
+            self.left_heading.config(text="侧视")
+        else:
+            self.plan.place(x=0,y=0,relwidth=1,relheight=1)
+            self.left_heading.config(text="螺柱点位图   ·   与俯视同向")
+            self.plan.draw(self.live.checked.copy())
+
     def toggle_settings(self):
         if self.settings.winfo_manager():self.settings.pack_forget()
         else:self.settings.pack(before=self.controls,fill="x",padx=18,pady=2)
 
-    def new_round(self):
-        if self.live.checked and not messagebox.askyesno("新一件","清除本件的点位状态？已保存的录像不受影响。"):return
-        self.round_no+=1
-        self.live.reset()
-        self.show_points()
-
     def show_points(self):
-        good=self.live.checked.copy()
-        self.total.config(text=f"第 {self.round_no} 件    已确认  {len(good)} / {COUNT}")
-        self.outcome.config(text=self.live.note)
+        with self.live.lock:
+            good=self.live.checked.copy()
+            waiting,hold=self.live.change.waiting,self.live.change.hold
+            number=self.live.number
+        if not self.show_side.get():self.plan.draw(good)
+        title="等待上件" if waiting else f"第 {number} 轮"
+        self.total.config(text=f"{title}    已确认  {len(good)} / {COUNT}")
+        warning=self.live.warning
+        if hold:warning="暂停确认 · 等待双路恢复，保留本轮"
+        if self.live.gap_count:warning=warning or f"本件有 {self.live.gap_count} 处时间跳变，需复核"
+        if any(c.delay>.65 for c in self.cams.values()):
+            warning=warning or "画面积压，注意录像完整性"
+        note="已捕获动作，正在确认…" if time.monotonic()<self.live.pulse_until else self.live.note
+        self.outcome.config(text=warning or note,fg="#a93529" if warning else "#365064")
+        while not self.live.feedback.empty():
+            part,state=self.live.feedback.get()
+            if part is self.live.piece and self.sound.get() and not self.replay:
+                if state=="hit":self.root.bell()
         for code,(cell,num,state) in zip(LABELS,self.tiles):
             ok=code in good
-            bg,fg=("#158353","#ffffff") if ok else ("#ffda67","#463511")
+            bg,fg=point_colors(ok)
             if cell.cget("bg")==bg:continue
             cell.config(bg=bg)
             num.config(bg=bg,fg=fg)
             state.config(bg=bg,fg=fg,text="✓ 已确认" if ok else "待确认")
 
+        if self.session and self.audit_view!=(waiting,number,good):
+            green=[code for code,(cell,_,_) in zip(LABELS,self.tiles) if cell.cget("bg")=="#158353"]
+            self.session.log("display",self.live.last_at,number=number,waiting=waiting,green=green)
+            self.audit_view=(waiting,number,good)
+
     def busy(self,mode):
         self.mode=mode
         for w in self.widgets:
-            w["state"]=("readonly" if isinstance(w,ttk.Combobox) else "normal") if mode=="离线" else "disabled"
-        for btn,on in [(self.connect,mode=="离线"),(self.close,mode in ("连接中","预览")),
-                       (self.record,mode=="预览"),(self.analyze,mode=="录制"),(self.import_btn,mode=="离线"),
-                       (self.review,self.last_report is not None)]:
+            w["state"]=("readonly" if isinstance(w,ttk.Combobox) else "normal") if mode=="就绪" else "disabled"
+        for btn,on in [(self.connect,mode=="就绪"),(self.close,mode in ("生产中","回放中")),
+                       (self.choose,mode=="就绪"),(self.review,self.last_report is not None)]:
             btn["state"]="normal" if on else "disabled"
 
     def toggle_secret(self):
@@ -313,94 +528,114 @@ class App:
 
     def load(self):
         self.models={v:Model(v) for v in VIEWS}
-        self.ui.put(("ready","两套模型已加载。请核对相机地址、共用凭据和通道，默认 101 主码流。"))
+        self.ui.put(("ready",f"模型已就绪 · {self.models['side'].device} · 默认 102 子码流，按开始后自动分轮"))
 
-    def connect_pair(self):
+    def select_source(self):
+        if self.replay:
+            self.replay=None
+        else:
+            selected=filedialog.askdirectory(title="选择包含两路 MP4 和时钟 CSV 的采集目录",initialdir=HOME)
+            if not selected:return
+            self.replay=Path(selected)
+        self.choose.config(text="切回相机" if self.replay else "选择回放")
+        self.source.config(text="离线回放 · "+self.replay.name if self.replay else "本机双路相机")
+
+    def start(self):
+        if self.mode!="就绪":return
         try:
-            d={k:v.get().strip() if k!="pwd" else v.get() for k,v in self.inputs.items()}
-            if d["side"]==d["top"]:raise ValueError("两台相机须填写不同的地址")
-            urls={v:endpoint(d[v],d["channel"],d["user"],d["pwd"]) for v in VIEWS}
-            if self.remember.get():field_secret.save(d["user"],d["pwd"])
-            else:field_secret.forget()
+            if shutil.disk_usage(HOME).free<2*1024**3:raise ValueError("剩余空间不足 2 GB")
+            urls=dict.fromkeys(VIEWS)
+            wall=None
+            if self.replay:
+                if not all((self.replay/(v+ext)).is_file() for v in VIEWS for ext in (".mp4","_clock.csv")):
+                    raise ValueError("请选择含 side、top 两路原片和时钟文件的目录")
+                try:wall=datetime.strptime(self.replay.name[:22],"%Y%m%d-%H%M%S-%f")
+                except ValueError:raise ValueError("需要保留原始录像时间目录名")
+            else:
+                d={k:v.get().strip() if k!="pwd" else v.get() for k,v in self.inputs.items()}
+                if d["side"]==d["top"]:raise ValueError("两台相机须填写不同的地址")
+                urls={v:endpoint(d[v],d["channel"],d["user"],d["pwd"]) for v in VIEWS}
+                if self.remember.get():field_secret.save(d["user"],d["pwd"])
             self.stop=threading.Event()
-            self.live.reset()
+            self.out=folder("replay" if self.replay else "production")
+            self.start_time=time.monotonic()
+            self.session=Session(self.out,self.start_time,"录像回放 · "+self.replay.name if self.replay else "现场生产",wall)
+            self.last_report=self.out/"review.html"
+            self.audit_view=None
+            self.live.start(self.session)
             self.cams={v:Camera(v,urls[v],self.stop,self.ui,self.models[v]) for v in VIEWS}
-            for cam in self.cams.values():cam.live=self.live
-            self.busy("连接中")
-            self.msg.set("正在连接，请等两路画面都出现后核对点位…")
-            for cam in self.cams.values():cam.start()
-        except ValueError as e:self.msg.set(str(e))
-        except OSError:self.msg.set("凭据保存失败，请取消记住后重试")
-
-    def disconnect(self):
-        if self.cams:
-            self.stop.set()
-            for cam in self.cams.values():cam.finish()
-        self.cams.clear();self.photos.clear();self.updated.clear()
-        for v in VIEWS:
-            self.images[v].configure(image="",text="等待连接")
-            self.status[v].set("离线")
-        self.busy("离线")
-        self.msg.set("已断开，录制的内容保留在记录目录")
-
-    def begin(self):
-        if not all(time.monotonic()-c.last<1 for c in self.cams.values()):
-            self.msg.set("请等两路画面恢复");return
-        if shutil.disk_usage(HOME).free<2*1024**3:
-            self.msg.set("可用空间不足 2 GB，请先腾出空间");return
-        self.out=folder("capture")
-        self.last_report=None
-        self.start_time=time.monotonic()+.45
-        try:
             for v,c in self.cams.items():
-                with c.lock:c.writer=Recorder(self.out,self.start_time,v)
-        except Exception:
-            self.disconnect();self.msg.set("录制初始化失败，请检查磁盘及编码器");return
-        self.busy("录制")
-        self.msg.set("正在本机录制。请记下真实动作顺序，结束后点击「停止并复核」。")
+                c.live=self.live
+                if not self.replay:c.writer=Recorder(self.out,self.start_time,v)
+            self.busy("回放中" if self.replay else "生产中")
+            if self.replay:self.thread(self.play)
+            else:
+                for cam in self.cams.values():cam.start()
+        except Exception as e:
+            if self.live.session:self.disconnect(True)
+            self.msg.set(str(e) if isinstance(e,ValueError) else "启动失败，请检查磁盘、模型和相机设置")
+            if self.accept:self.root.after(300,self.quit)
 
-    def end(self,incomplete=False):
+    def play(self):
+        cams=self.cams
+        stop=self.stop
+        counts=dict.fromkeys(VIEWS,0)
+        session=self.session
+        session.log("input",self.start_time,path=str(self.replay),mode="original MP4 + source clocks")
+        for v,img,sec,pts,i in replay_frames(self.replay):
+            if stop.is_set():return
+            c=cams[v]
+            c.shape=(1920,1080)
+            at=self.start_time+sec
+            counts[v]+=1
+            self.live.submit(v,img,at,pts,i)
+            self.live.inputs.join()
+            if i%4==0:
+                c.last=time.monotonic()
+                c.annotate(img,at)
+            if self.live.tasks.qsize()>1:self.live.tasks.join()
+        session.log("eof",self.live.last_at,frames=counts)
+        self.ui.put(("eof","原片结束，正在归档"))
+
+    def end(self):
+        if messagebox.askyesno("结束班次","结束当前采集并归档未完成轮次？日常换件无需操作。"):
+            self.disconnect()
+
+    def disconnect(self,incomplete=False,reason="停班归档"):
+        if self.finishing or not self.live.session:return
+        self.stop.set()
         for cam in self.cams.values():cam.finish()
-        if incomplete:(self.out/"incomplete.txt").write_text("stream interrupted",encoding="utf8")
-        self.disconnect()
-        self.process({v:self.out/(v+".mp4") for v in VIEWS},True)
-
-    def import_files(self):
-        files={}
+        self.cams={}
+        self.photos.clear()
+        self.updated.clear()
         for v in VIEWS:
-            path=filedialog.askopenfilename(title="选择"+TITLES[v]+"录像",filetypes=[("视频","*.mp4 *.mkv *.mov *.avi"),("全部","*.*")])
-            if not path:return
-            files[v]=Path(path)
-        self.out=folder("files")
-        self.process(files,False)
-
-    def process(self,files,live):
-        self.last_report=None
-        self.busy("复核")
-        self.msg.set("本轮已结束，正在逐帧处理，原始录像不改动。")
-        def review():
-            data=run(files,self.out,self.models,live,lambda t:self.ui.put(("text",t)))
-            msg=f'本轮有 {len(data["events"])} 个亮灯候选，{len(data["gaps"])} 个时间缺口。请打开报告核对。'
-            self.ui.put(("done",msg))
-        self.thread(review)
+            self.images[v].configure(image="",text="等待开始")
+            self.status[v].set("离线")
+        self.finishing=self.live.stop(incomplete,reason)
+        self.busy("归档中")
 
     def open(self):
         if self.last_report:webbrowser.open(self.last_report.as_uri())
 
     def tick(self):
+        if self.finishing and self.finishing.is_set():
+            self.finishing=None
+            self.busy("就绪")
+            self.msg.set(self.live.warning or "已归档，可进入本班复核。")
+            if self.accept:self.root.after(250,self.quit)
         while not self.ui.empty():
             kind,t=self.ui.get()
             if kind=="error":
-                if self.mode=="录制":self.end(True)
-                elif self.cams:self.disconnect()
-                elif self.models:self.busy("离线")
-            elif kind in ("ready","done"):
-                if kind=="done":self.last_report=self.out/"review.html"
-                self.busy("离线")
+                if self.live.session:self.disconnect(True)
+                elif self.accept:self.root.after(300,self.quit)
+            elif kind=="ready":
+                self.busy("就绪")
+                if self.accept:self.root.after(100,self.connect.invoke)
+            elif kind=="eof":self.disconnect(reason="原片结束归档")
             self.msg.set(t)
         online=0
         for v,cam in self.cams.items():
-            if time.monotonic()-cam.last>1.5:
+            if not self.replay and time.monotonic()-cam.last>1.5:
                 self.status[v].set("等待画面或信号中断")
                 self.images[v].configure(image="",text="无实时画面")
                 continue
@@ -408,32 +643,58 @@ class App:
             if not view:continue
             online+=1
             img,info,at=view
+            if at<self.live.origin:
+                self.images[v].configure(image="",text="等待本轮新画面")
+                self.status[v].set("正在同步")
+                continue
+            if cam.delay>.65:info+=f" · 积压约 {cam.delay:.1f} 秒"
             if self.updated.get(v)==at:continue
             self.updated[v]=at
+            if v=="side" and not self.show_side.get():
+                self.status[v].set("侧视  ·  "+info)
+                continue
             label=self.images[v]
             w=max(16,min(label.winfo_width()-4,(label.winfo_height()-4)*16//9))
             data=cv.imencode(".ppm",cv.resize(img,(w,w*9//16)))[1].tobytes()
             self.photos[v]=tk.PhotoImage(data=data,format="PPM")
             label.configure(image=self.photos[v],text="")
             self.status[v].set(info)
-        if self.mode=="连接中" and online==2:
-            self.busy("预览")
-            self.msg.set("实时判定中   ·   蓝框为工具，灰圈为干扰点。更换工件请点「新一件」，录像可独立开启。")
         self.show_points()
-        if self.mode=="录制":
-            elapsed=max(0,int(time.monotonic()-self.start_time))
-            counts=" / ".join(str(c.writer.frames if c.writer else 0) for c in self.cams.values())
-            self.clock.set(f"REC  {elapsed//60:02}:{elapsed%60:02}   {counts}")
+        if self.mode in ("生产中","回放中"):
+            elapsed=max(0,int(self.live.last_at-self.start_time))
+            self.clock.set(f"{self.mode}  {elapsed//60:02}:{elapsed%60:02}")
+            piece=self.live.piece
+            if online<2 and not self.replay:self.msg.set("等待双路画面 · 信号中断会自动重连，保留当前进度")
+            elif piece:
+                events=piece.events
+                remaining="  ".join(k for k in LABELS[:COUNT] if k not in self.live.checked)
+                status="待确认　"+remaining if remaining else "视觉点位已齐 · 不作放行判定"
+                self.msg.set(status+"　｜　"+self.live.note)
+            else:self.msg.set("请放置工件，双路稳定配准后自动开始。")
         else:self.clock.set(self.mode)
-        self.root.after(90,self.tick)
+        self.root.after(45,self.tick)
 
     def quit(self):
-        if self.mode in ("录制","复核") and not messagebox.askyesno("退出","现在退出会中断本轮分析，仍要退出吗？"):return
-        if self.mode=="录制":(self.out/"incomplete.txt").write_text("closed by operator",encoding="utf8")
-        self.disconnect()
-        self.root.destroy()
+        if self.mode in ("生产中","回放中") and not messagebox.askyesno("退出","确认停止当前任务并退出？"):return
+        if self.cams:self.disconnect()
+        def finish():
+            if self.finishing and not self.finishing.is_set():self.root.after(100,finish)
+            else:self.root.destroy()
+        finish()
 
 if __name__=="__main__":
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--replay",type=Path)
+    parser.add_argument("--accept",action="store_true")
+    parser.add_argument("--history",action="store_true")
+    parser.add_argument("--channel",choices=("101","102"),default="102")
+    args=parser.parse_args()
+    if args.history:
+        history()
+        raise SystemExit()
+    if args.accept and not args.replay:parser.error("--accept 只接受离线录像")
     window=tk.Tk()
-    App(window)
+    if args.accept:window.attributes("-alpha",0)
+    app=App(window,args.replay,args.accept)
+    app.inputs["channel"].set(args.channel)
     window.mainloop()

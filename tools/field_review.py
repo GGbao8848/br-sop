@@ -35,8 +35,14 @@ class Model:
         if not COUNT:raise ValueError("缺少本机标定配置 field_private.json")
         self.view=view
         self.loc=SideLocator() if view=="side" else Locator(CAL)
-        self.net=ov.Core().compile_model(str(ROOT/f"tool_{view}_1214_v1.onnx"),"CPU",
-                                         {"PERFORMANCE_HINT":"LATENCY","INFERENCE_NUM_THREADS":4})
+        core=ov.Core()
+        self.device=os.getenv("BRSOP_DEVICE","CPU").strip().upper()
+        if self.device not in core.available_devices and not (
+                self.device=="GPU" and any(d.startswith("GPU.") for d in core.available_devices)):
+            raise ValueError(f"OpenVINO 找不到 {self.device}，可用设备 {core.available_devices}")
+        options={"PERFORMANCE_HINT":"LATENCY"}
+        if self.device=="CPU":options["INFERENCE_NUM_THREADS"]=4
+        self.net=core.compile_model(str(ROOT/f"tool_{view}_1214_v1.onnx"),self.device,options)
     def predict(self,raw):
         small=cv.resize(raw,(1280,720))
         boxes,scores,_,_=detect(self.net,self.net.output(0),small,640,.5 if self.view=="side" else .3,.45)

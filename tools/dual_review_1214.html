@@ -20,10 +20,12 @@ figcaption{padding:5px 12px;font-size:13px}svg{display:block;width:100%}
 <main>
 <header><div><small>内部复核　/　候选记录　·　不用于工序放行</small><h1>工具落在了哪一颗？</h1></div>
 <div><select id="set"></select> <button onclick="downloadReview()">导出复核记录</button></div></header>
-<div id="stat" class="bar"></div><div id="alert"></div>
+<div id="period"></div><div id="stat" class="bar"></div><div id="alert"></div>
 <div class="grid"><aside id="list"></aside><section>
 <div class="row"><h2 id="heading"></h2><label><input id="overlay" type="checkbox" checked> 显示标记</label></div>
 <div id="details"></div><div class="pics" id="pictures"></div>
+<video id="clip" controls muted playsinline preload="metadata" hidden style="width:100%;max-height:44vh;background:#0b1a28"></video>
+<small id="clipInfo"></small>
 <div class="row"><label>我的核对　<select id="truth"></select></label><input id="note" placeholder="可填观察到的动作或异常" style="flex:1;min-width:200px"><button id="next">下一条 →</button></div>
 <p id="notes"></p><hr style="border:0;border-top:1px solid #dfe7ef">
 <label>整轮补记 · 包括没有产生候选的动作、断帧和人工真值<textarea rows="2" id="extra" placeholder="例如，第几秒做了什么，系统有没有记录。关闭前请导出复核记录。"></textarea></label>
@@ -39,25 +41,41 @@ for(const v of ["未核对",...ids,"非目标","移动或悬空","无法确认"]
 let current,index;
 function init(){
 current=sets[+$('set').value];$('extra').value=current.extra||"";
+if(current.begin){
+ $('period').textContent=current.begin+" 至 "+(current.end||"检测中")+"　·　";
+ for(const [title,url] of [["返回轮次列表","../review.html"],["到位俯视","start-top.jpg"],["到位侧视","start-side.jpg"],...(current.status==="离台归档"?[["空台俯视","end-top.jpg"],["空台侧视","end-side.jpg"]]:[])]){
+   const a=document.createElement("a");a.href=url;a.textContent=title+"　";$('period').append(a)
+ }
+}
 let events=current.events,hits=events.filter(e=>e.state==='hit').map(e=>e.geometry),missing=ids.filter(id=>!hits.includes(id));
 $('stat').innerHTML=[["亮灯候选",events.length],["不同目标",hits.length+" / "+ids.length],...["repeat","other","unknown"].map(v=>[states[v],events.filter(e=>e.state===v).length])].map(([k,n])=>'<div>'+k+'<strong>'+n+'</strong></div>').join("");
 const gaps=current.gaps||[];
-$('alert').textContent=(current.incomplete?"采集中断，本轮不完整。 ":"")+"未观察到的目标　"+(missing.join("、")||"无")+"　｜　"+(gaps.length?"发现 "+gaps.length+" 段时间缺口 · "+gaps.slice(0,5).map(([v,a,b])=>(v==="side"?"侧":"俯")+" "+time(a)+"–"+time(b)).join("，")+"。请回看两路，不能据此认定漏做。":current.gaps?"未检测到超过 75 ms 的帧间隔，仍需人工核对。":"历史样本未自动检查时钟。");
+$('alert').textContent=(current.incomplete?(current.issues?.join("、")||"采集中断，本轮不完整")+"。 ":"")+"未确认的目标　"+(missing.join("、")||"无")+"　｜　"+(gaps.length?"发现 "+gaps.length+" 段时间缺口 · "+gaps.slice(0,5).map(([v,a,b])=>(v==="side"?"侧":"俯")+" "+time(a)+"–"+time(b)).join("，")+"。请回看两路，不能据此认定漏做。":current.gaps?"未检测到超过 75 ms 的帧间隔，仍需人工核对。":"历史样本未自动检查时钟。");
 $('list').replaceChildren();
 events.forEach((e,i)=>{let b=document.createElement("button");b.innerHTML="<span>"+(i+1)+"　"+time(e.side_ms)+"</span><b>"+states[e.state]+" "+(e.geometry.startsWith("P")?e.geometry:"")+"</b>";b.onclick=()=>select(i);$('list').appendChild(b)});
-select(0)}
+const start=Number(location.hash.slice(1))-1;
+select(Number.isInteger(start)&&start>=0&&start<events.length?start:0)}
 function picture(pic,label,ms){
 if(!pic)return "<figure><figcaption>"+label+" · 缺少证据</figcaption></figure>";
 let marks=pic.rect?'<rect x="'+pic.rect[0]+'" y="'+pic.rect[1]+'" width="'+pic.rect[2]+'" height="'+pic.rect[3]+'" fill="none" stroke="#58eaff" stroke-width="2"/>':"";
 for(let [name,x,y,on] of pic.marks){let c=on?'#ffe15a':'#e3f6f2';marks+='<circle cx="'+x+'" cy="'+y+'" r="'+(on?10:5)+'" fill="none" stroke="'+c+'" stroke-width="2"/><text x="'+(x+8)+'" y="'+(y-8)+'" font-size="14" fill="'+c+'" paint-order="stroke" stroke="#162e3d" stroke-width="3">'+name+'</text>'}
-return '<figure><figcaption>'+label+' · '+time(ms)+'</figcaption><svg viewBox="0 0 '+pic.w+' '+pic.h+'"><image width="100%" height="100%" href="'+pic.image+'"/><g class="overlay">'+marks+'</g></svg></figure>'}
+let view='0 0 '+pic.w+' '+pic.h;
+if(pic.rect&&pic.w===1920){
+ const [x,y,w,h]=pic.rect;
+ view=[Math.max(0,Math.min(x+w/2-300,1320)),Math.max(0,Math.min(y+h/2-220,640)),600,440].join(' ');
+}
+const link=/^\d+-(side|top)\.jpg$/.test(pic.image)?'　<a style="color:#9bedde" target="_blank" href="'+pic.image+'">查看原图</a>':'';
+return '<figure><figcaption>'+label+' · '+time(ms)+link+'</figcaption><svg viewBox="'+view+'"><image width="'+pic.w+'" height="'+pic.h+'" href="'+pic.image+'"/><g class="overlay">'+marks+'</g></svg></figure>'}
 function select(i){
 index=i;const e=current.events[i];
 Array.from($('list').children).forEach((b,j)=>b.classList.toggle("active",i===j));
 $('next').disabled=!e||i+1>=current.events.length;$('truth').disabled=$('note').disabled=!e;
 $('heading').textContent=e?"#"+(i+1)+"　"+states[e.state]+"　"+(e.joint||""):"没有形成亮灯候选，请对照人工记录";
-$('details').textContent=e?(e.reason||"窗口支持 "+e.votes+" / 9")+"　·　对时相关度 "+e.correlation:"请检查工具是否入镜、指示灯是否可见及相机方向";
+$('details').textContent=e?(e.time?e.time+"　":"")+(e.reason||"窗口支持 "+e.votes+" / 9")+"　·　对时相关度 "+(e.correlation??"不足"):"请检查工具是否入镜、指示灯是否可见及相机方向";
 $('pictures').innerHTML=e?picture(e.sidePic,"侧视",e.side_ms)+picture(e.topPic,"俯视",e.top_ms):"";
+const clip=$('clip');clip.pause();clip.hidden=!e?.clip;
+if(e?.clip)clip.src=e.clip;else clip.removeAttribute('src');
+$('clipInfo').textContent=e?.clipNote||"";
 $('truth').value=e?.truth||"未核对";$('note').value=e?.note||"";count()}
 function count(){$('notes').textContent="本轮已核对 "+current.events.filter(e=>e.truth&&e.truth!=="未核对").length+" / "+current.events.length+" 条。关闭网页前请导出。"}
 $('extra').oninput=()=>current.extra=$('extra').value;
