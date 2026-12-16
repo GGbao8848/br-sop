@@ -7,6 +7,7 @@ import time
 from field_review import Model, register, cv, np, VIEWS
 from field_vision import associate, LABELS, COUNT, redness, movement
 from field_events import Piece, write_clip, atomic
+from lamp_signal import pulse
 
 def align(side,top,at):
     # Compare changes in the two images over the same few seconds, allowing
@@ -119,7 +120,7 @@ def inspect_view(model,seq):
         detections.append(b[0]*1.5)
     return detections,lights
 
-def judge(models,frames,event,extra):
+def judge(models,frames,event,extra,context=(),center=0.):
     boxes={}
     points={}
     lights=0
@@ -151,8 +152,16 @@ def judge(models,frames,event,extra):
             if len(b)==1 and red>=10 and np.linalg.norm(b[0]*1.5-boxes["side"][4])<30:
                 lights+=1
                 if lights>=3:break
+    event["strong_frames"]=lights
     if lights<3:
-        return "工具灯信号偏弱，需人工核对"
+        # Only supplement a weak lamp. Never resolve ambiguous geometry,
+        # time sync, missing detections, motion or an interrupted session here.
+        proof=None
+        if key in LABELS[:COUNT] and event["votes"]==9:
+            proof=pulse(context,center,boxes["side"][4])
+        if not proof:
+            return "工具灯信号偏弱，需人工核对"
+        event["lamp_pulse"]=proof
     if key=="other":
         event.update(geometry=key,state="other")
         return "非目标点，未计入"
@@ -189,7 +198,7 @@ def evaluate_event(models,event,targets,buf,strong):
     else:
         extra=[r[2] for r in buf["side"] if r[0] in strong and abs(r[0]-center)<.29
                and all(r[2] is not img for img in frames["side"])]
-        try:event["reason"]=judge(models,frames,event,extra)
+        try:event["reason"]=judge(models,frames,event,extra,buf["side"],center)
         except Exception as exc:event["reason"]="判定异常 "+type(exc).__name__
 
 
@@ -476,13 +485,15 @@ class Live:
         if event["state"]=="hit":good.add(key)
         # Only a compact decision record is on the critical path.
         piece.session.log("action",at,number=piece.number,checked=sorted(good),
-                          state=event["state"],point=event["joint"],reason=event["reason"])
+                          state=event["state"],point=event["joint"],reason=event["reason"],
+                          strong_frames=event.get("strong_frames"),lamp_pulse=event.get("lamp_pulse"))
         piece.decided=good
         with self.lock:
             if self.piece is piece:
                 self.checked=good.copy()
                 self.pulse_until=0
-                self.note=event["reason"] or key+(" 已确认过，不重复计数" if event["state"]=="repeat" else " 双路确认")
+                self.note=("待复核 · "+event["reason"] if event["state"]=="unknown" else
+                           event["reason"] or key+(" 已确认过，不重复计数" if event["state"]=="repeat" else " 双路确认"))
                 self.feedback.put((piece,event["state"]))
         self.archives.put(("event",piece,event,images,pairs))
 

@@ -308,7 +308,7 @@ class Camera:
                         cv.putText(vis,LABELS[k],(x+5,y-5),cv.FONT_HERSHEY_SIMPLEX,.48,col,w,cv.LINE_AA)
         for x,y,u,v in np.rint(boxes*.75).astype(int):
             cv.rectangle(vis,(x,y),(u,v),(255,214,40),2)
-        if self.view=="side":info+="   ·   "+("有红光" if red>=10 else "未见红光")
+        if self.view=="side":info+="   ·   "+("发现红光，待判定" if red>=3 else "当前帧未见红光")
         self.preview=(vis,f"{self.shape[0]} × {self.shape[1]}  ·  工具框 {len(boxes)}  ·  "+info,at)
 
 
@@ -514,7 +514,7 @@ class App:
         if any(c.delay>.65 for c in self.cams.values()):
             warning=warning or "画面积压，注意录像完整性"
         note="已捕获动作，正在确认…" if time.monotonic()<self.live.pulse_until else self.live.note
-        self.outcome.config(text=warning or note,fg="#a93529" if warning else "#365064")
+        self.outcome.config(text=(warning+"  ·  "+note if warning else note),fg="#a93529" if warning else "#365064")
         while not self.live.feedback.empty():
             part,state=self.live.feedback.get()
             if part is self.live.piece and self.sound.get() and not self.replay:
