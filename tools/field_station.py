@@ -6,11 +6,12 @@ import os
 from pathlib import Path
 import queue
 import shutil
+import socket
 import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 import webbrowser
 
 from field_review import CFG, COUNT, HOME, Model, VIEWS, cv, folder, np, register, resize, run
@@ -137,6 +138,19 @@ class Recorder:
         self.thread.join()
         if self.failure:raise OSError("录像未完整保存") from self.failure
 
+class StreamRejected(Exception):
+    """An RTSP open failure cannot safely be retried with the same credentials."""
+
+
+def port_ready(source):
+    url=urlsplit(source)
+    try:
+        with socket.create_connection((url.hostname,url.port or 554),timeout=2):
+            return True
+    except OSError:
+        return False
+
+
 class Camera:
     def __init__(self,view,source,stop,ui,model):
         self.view,self.stop,self.ui,self.model=view,stop,ui,model
@@ -171,6 +185,13 @@ class Camera:
         try:
             while not self.stop.is_set():
                 self.error=""
+                # No credentials on network probes. OpenCV hides the RTSP status
+                # (including 401), so never repeat a failed authenticated open.
+                if not port_ready(source):
+                    self.ui.put(("text",TITLES[self.view]+"网络不可达，等待恢复"))
+                    if self.stop.wait(2):break
+                    continue
+                if self.stop.is_set():break
                 self.read_stream(source)
                 if self.stop.is_set():break
                 self.live.fault(self.view,time.monotonic(),TITLES[self.view]+"中断，需复核")
@@ -181,6 +202,10 @@ class Camera:
                 self.update=0
                 self.ui.put(("text",TITLES[self.view]+"信号中断，保留本轮并自动重连"))
                 if self.stop.wait(2):break
+        except StreamRejected as exc:
+            if not self.stop.is_set():
+                self.stop.set()
+                self.ui.put(("rejected",TITLES[self.view]+str(exc)))
         except Exception:
             if not self.stop.is_set():
                 self.ui.put(("error",TITLES[self.view]+"采集或磁盘写入失败，请检查"))
@@ -190,24 +215,29 @@ class Camera:
     def read_stream(self,source):
         cap=None
         try:
-            cap=cv.VideoCapture(source,cv.CAP_FFMPEG,[cv.CAP_PROP_OPEN_TIMEOUT_MSEC,6000,
-                cv.CAP_PROP_READ_TIMEOUT_MSEC,4500,cv.CAP_PROP_N_THREADS,3])
-            if not cap.isOpened():
-                self.error="连接失败，请检查网线、IP、通道和共用凭据"
-                return
+            try:
+                cap=cv.VideoCapture(source,cv.CAP_FFMPEG,[cv.CAP_PROP_OPEN_TIMEOUT_MSEC,6000,
+                    cv.CAP_PROP_READ_TIMEOUT_MSEC,4500,cv.CAP_PROP_N_THREADS,3])
+            except cv.error:
+                cap=None
+            if cap is None or not cap.isOpened():
+                raise StreamRejected("取流失败，已停止重试。请核对账号、密码和通道。若提示 401 或设备锁定，请确认解锁后再开始。")
             if cap.get(3)*9!=cap.get(4)*16:
-                raise ValueError("请使用原始 16:9 画面")
+                raise StreamRejected("请使用原始 16:9 画面")
             self.fps=cap.get(cv.CAP_PROP_FPS)
             self.shape=(round(cap.get(3)),round(cap.get(4)))
             if not 24<=self.fps<=26:
-                raise ValueError("相机须为 25 fps")
+                raise StreamRejected("相机须为 25 fps")
+            received=False
             while not self.stop.is_set():
                 ok,raw=cap.read()
                 now=time.monotonic()
                 if self.stop.is_set():break
                 if not ok:
+                    if not received:raise StreamRejected("未收到首帧，已停止重试。请检查网络、通道和凭据。")
                     self.error="视频断流，本轮需复核"
                     break
+                received=True
                 frame=resize(raw)
                 self.last=now
                 self.latest=(frame,now)
@@ -360,6 +390,7 @@ class App:
         self.live=Live()
         self.tiles=[]
         self.finishing=None
+        self.connection_error=""
         try:user,pwd=field_secret.load()
         except Exception:user,pwd="",""
         self.remember=tk.BooleanVar(value=bool(pwd))
@@ -555,7 +586,8 @@ class App:
                 d={k:v.get().strip() if k!="pwd" else v.get() for k,v in self.inputs.items()}
                 if d["side"]==d["top"]:raise ValueError("两台相机须填写不同的地址")
                 urls={v:endpoint(d[v],d["channel"],d["user"],d["pwd"]) for v in VIEWS}
-                if self.remember.get():field_secret.save(d["user"],d["pwd"])
+            self.connection_error=""
+            self.save_after_connect=not self.replay and self.remember.get()
             self.stop=threading.Event()
             self.out=folder("replay" if self.replay else "production")
             self.start_time=time.monotonic()
@@ -621,18 +653,21 @@ class App:
         if self.finishing and self.finishing.is_set():
             self.finishing=None
             self.busy("就绪")
-            self.msg.set(self.live.warning or "已归档，可进入本班复核。")
+            self.msg.set(self.connection_error or self.live.warning or "已归档，可进入本班复核。")
             if self.accept:self.root.after(250,self.quit)
         while not self.ui.empty():
             kind,t=self.ui.get()
-            if kind=="error":
+            if kind=="rejected":
+                self.connection_error=t
+                if self.live.session:self.disconnect(True)
+            elif kind=="error":
                 if self.live.session:self.disconnect(True)
                 elif self.accept:self.root.after(300,self.quit)
             elif kind=="ready":
                 self.busy("就绪")
                 if self.accept:self.root.after(100,self.connect.invoke)
             elif kind=="eof":self.disconnect(reason="原片结束归档")
-            self.msg.set(t)
+            self.msg.set(self.connection_error or t)
         online=0
         for v,cam in self.cams.items():
             if not self.replay and time.monotonic()-cam.last>1.5:
@@ -661,6 +696,10 @@ class App:
             self.status[v].set(info)
         self.show_points()
         if self.mode in ("生产中","回放中"):
+            if self.save_after_connect and online==2 and not self.stop.is_set():
+                self.save_after_connect=False
+                try:field_secret.save(self.inputs["user"].get().strip(),self.inputs["pwd"].get())
+                except Exception:messagebox.showwarning("相机设置","本机无法保存凭据，本次检测继续。")
             elapsed=max(0,int(self.live.last_at-self.start_time))
             self.clock.set(f"{self.mode}  {elapsed//60:02}:{elapsed%60:02}")
             piece=self.live.piece
