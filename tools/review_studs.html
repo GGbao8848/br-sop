@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>11 颗螺柱 · 双机位标定复核</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eef2f5;color:#142c3b;font:15px/1.6 "Microsoft YaHei UI",sans-serif}
+main{max-width:1710px;margin:auto;padding:22px 3.2%}header,.bar,.tools,nav{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header{justify-content:space-between;margin-bottom:18px}
+h1{font-size:25px;letter-spacing:.02em;margin:1px 0}small,.muted{font-size:13px;color:#537084}small{letter-spacing:.04em}
+button,a{border:1px solid #c8d6df;background:white;border-radius:7px;font:inherit;cursor:pointer;padding:6px 13px;color:#244559;text-decoration:none}
+button:hover,a:hover{background:#e2f4fa}button:focus-visible{outline:3px solid #eeb33e}
+button[aria-pressed=true],.primary{background:#075f65;border-color:#075f65;color:white}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(280px,24%);gap:16px;align-items:start}
+section,aside{background:white;border:1px solid #d4dfe4;border-radius:12px;overflow:hidden}
+.bar{padding:13px 16px;justify-content:space-between}#map{display:block;width:100%;background:#152c37}
+#map g{cursor:pointer}#map text{font:bold 52px Arial;fill:white;text-anchor:middle;dominant-baseline:central}
+#ids{display:grid;grid-template-columns:repeat(11,1fr);gap:5px;padding:13px}#ids button{padding:5px 0;font:600 14px/1.7 Consolas,monospace}
+aside{padding:16px}h2{font-size:18px;margin:0}h3{font-size:14px;margin:12px 0 6px}#detail,#proof{display:block;width:100%;border-radius:6px;background:#e2eaed}
+#detail{cursor:crosshair}#proof{max-height:270px;object-fit:contain;background:#182f3b}.coords{font-family:Consolas,monospace;color:#036869;font-size:16px}
+.legend{display:flex;gap:18px;align-items:center;flex-wrap:wrap;font-size:13px}.dot{display:inline-block;width:11px;height:11px;border:2px solid #00706e;border-radius:50%;margin-right:5px}
+#source{overflow-wrap:anywhere}footer{padding:14px 17px;border-top:1px solid #e0e8ed;font-size:13px}
+#counter{font-weight:600;color:#075f65}.tools{gap:7px}#state{font-size:13px;color:#006e6a}label{cursor:pointer}
+@media(max-width:960px){.layout{grid-template-columns:1fr}#ids{grid-template-columns:repeat(6,1fr)}aside{display:grid;grid-template-columns:1fr 1fr;gap:12px}aside>.bar,aside>div:last-child{grid-column:1/-1}}
+.cases{margin:16px 0;padding:19px 22px}.cases p{margin:6px 0 14px}
+.cases nav{margin:12px 0}.strip{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+.strip img{width:100%;display:block;border-radius:7px}.strip b{display:block;margin-bottom:6px}
+@media(max-width:650px){.strip{grid-template-columns:1fr}}
+</style>
+<main>
+<header><div><small>BR SOP　 /　 2026.12.14　 /　 4K 参考帧</small><h1>11 颗螺柱 · 双机位标定复核</h1></div>
+<div class="tools"><span id="state" role="status"></span><button id="reset">还原当前点</button><button class="primary" id="export">导出坐标 JSON</button></div></header>
+<div class="layout"><section>
+<div class="bar"><nav id="views"></nav><label id="toggle"><input type="checkbox" id="neg"> 显示易混点</label></div>
+<svg id="map" viewBox="0 0 3840 2160" xmlns="http://www.w3.org/2000/svg"><image id="base" width="3840" height="2160"/><g id="dots"></g></svg>
+<div id="ids"></div>
+<footer><div class="legend"><span><i class="dot"></i>目标柱顶</span><span><i class="dot" style="border-color:#c87800"></i>当前点</span><span>编号按正向指认顺序固定，切换视角时保留选择。</span></div>
+<div class="muted" id="source"></div></footer>
+</section><aside>
+<div class="bar" style="padding:0"><h2 id="current"></h2><div class="tools"><button id="prev" aria-label="上一颗">←</button><button id="next" aria-label="下一颗">→</button></div></div>
+<div><h3>柱顶放大　<span class="muted">点击微调中心</span></h3>
+<canvas width="360" height="186" id="detail"></canvas>
+<div class="coords" id="xy"></div><div class="muted" id="half"></div></div>
+<div><h3>手指指认　<span id="when" class="muted"></span></h3><img id="proof" alt="指认帧的局部原图"></div>
+<div><p class="muted">用手指确认编号，在没有遮挡的参考帧上取柱顶中心。侧视仅辅助对应。标定草案不代表检测合格。</p>
+<div class="muted">调整仅在本页生效。导出后保留 JSON，关闭页面会丢失未导出的修改。</div></div>
+</aside></div>
+<section class="cases"><h2>同样亮灯，落点不同</h2>
+<p class="muted">取自含错点的反向双机录像，按动作近似配对。P 为目标，N 为排除点。此处展示的是回放候选，未确认工艺合格信号。</p>
+<nav id="cases"></nav><div class="strip">
+<div><b id="ts"></b><img id="sideFrame" alt="侧视灯光"></div>
+<div><b id="tt"></b><img id="topFrame" alt="俯视落点"></div>
+<div><b id="tr"></b><img id="refFrame" alt="同区域无遮挡参考帧"></div>
+</div></section></main>
+<script>
+const data=__CONFIG__, raw=JSON.parse(JSON.stringify(data)), pics=__PICTURES__;
+const el=id=>document.getElementById(id), pid=i=>'P'+String(i+1).padStart(2,'0');
+let view='A_top',idx=0;
+const labels={A_top:'正向俯视',B_top:'反向俯视',A_side:'正向侧视',B_side:'反向侧视'};
+const offsets={A_top:[[66,-110],[110,0],[75,-94],[0,-118],[-64,-90],[110,5],[86,-88],[0,120],[-124,0],[95,-88],[-85,95]],B_top:[[-75,105],[-108,18],[-65,-101],[5,-107],[72,-94],[105,10],[-98,64],[-50,-115],[95,49],[96,25],[68,-100]],A_side:[[-98,78],[120,0],[-120,8],[-120,0],[-115,-10],[0,-121],[115,56],[-115,-30],[25,118],[110,-84],[-21,-103]],B_side:[[96,-70],[-116,0],[120,-10],[120,5],[121,42],[-36,112],[-120,5],[115,40],[-60,-108],[-110,66],[118,6]]};
+const cache={};
+function button(parent,text,click){const b=document.createElement('button');b.textContent=text;b.onclick=click;el(parent).append(b);return b}
+const views=Object.keys(labels).map(k=>button('views',labels[k],()=>{view=k;render()}));
+const ids=Array.from({length:11},(_,i)=>button('ids',pid(i),()=>{idx=i;render()}));
+function zoom(){
+ const key=view, canvas=el('detail'), ctx=canvas.getContext('2d'), im=cache[key];
+ if(!im.complete||!im.naturalWidth){im.onload=()=>{if(key===view)zoom()};return}
+ const [x,y]=raw[key].tip_centers_4k[idx], [u,v]=data[key].tip_centers_4k[idx];
+ ctx.drawImage(im,x-90,y-46,180,93,0,0,360,186);
+ for(let [color,line] of [['#10252d',4],['#ffd453',2]]){
+ ctx.strokeStyle=color;ctx.lineWidth=line;ctx.beginPath();ctx.arc(180+(u-x)*2,92+(v-y)*2,15,0,2*Math.PI);ctx.stroke()}
+}
+function render(){
+ const v=data[view],[x,y]=v.tip_centers_4k[idx],name=pid(idx),file=view+'.jpg';
+ views.forEach((b,i)=>b.setAttribute('aria-pressed',Object.keys(labels)[i]===view));
+ ids.forEach((b,i)=>b.setAttribute('aria-pressed',idx===i));
+ if(!cache[view]){let im=new Image;im.src=pics[file];cache[view]=im}
+ if(el('base').dataset.key!==view){el('base').setAttribute('href',pics[file]);el('base').dataset.key=view}
+ el('toggle').hidden=!v.nearby_exclusions_4k;
+ const crosses=el('neg').checked?(v.nearby_exclusions_4k||[]).map(([a,b],i)=>`<path d="M${a-18} ${b-18}l36 36m-36 0l36 -36" stroke="#ff6047" stroke-width="10"><title>排除点 N${String(i+1).padStart(2,'0')}</title></path>`).join(''):'';
+ el('dots').innerHTML=crosses+v.tip_centers_4k.map(([a,b],i)=>{
+ const [dx,dy]=offsets[view][i],color=i===idx?'#ffcb4a':'#49f5d9',l=Math.hypot(dx,dy);
+ return `<g data-i="${i}" transform="translate(${a} ${b})"><path d="M${dx*28/l} ${dy*28/l}L${dx} ${dy}" stroke="#122d36" stroke-width="12"/><circle r="30" fill="transparent" stroke="#112a30" stroke-width="14"/><circle r="30" fill="transparent" stroke="${color}" stroke-width="8"/><circle cx="${dx}" cy="${dy}" r="44" fill="${i===idx?'#9c5501':'#073e42'}" stroke="${color}" stroke-width="6"/><text x="${dx}" y="${dy}">${i+1}</text></g>`}).join('');
+ el('current').textContent=name+' · '+labels[view];el('xy').textContent='4K  ('+x+', '+y+')';
+ el('half').textContent='1080p 坐标　('+x/2+', '+y/2+')';el('proof').src=pics[view+'_'+name+'.jpg'];
+ el('when').textContent='约 '+(v.finger_pts_ms[idx]/1000).toFixed(2)+' 秒';
+ el('source').textContent=v.file+'　·　参考帧 '+v.reference_frame+'　·　指认帧 '+v.finger_frames[idx]+'（从 0 开始）';
+ let n=0;for(const k in data)data[k].tip_centers_4k.forEach((p,i)=>{if(p.toString()!==raw[k].tip_centers_4k[i].toString())n++});
+ el('state').textContent=n?'已调整 '+n+' 个坐标':'初标草案';zoom()
+}
+el('dots').onclick=e=>{const g=e.target.closest('[data-i]');if(g){idx=+g.dataset.i;render()}};
+el('detail').onclick=e=>{const r=e.target.getBoundingClientRect(),[x,y]=raw[view].tip_centers_4k[idx];data[view].tip_centers_4k[idx]=[Math.round(x-90+(e.clientX-r.left)*180/r.width),Math.round(y-46+(e.clientY-r.top)*93/r.height)];render()};
+el('reset').onclick=()=>{data[view].tip_centers_4k[idx]=raw[view].tip_centers_4k[idx].slice();render()};
+el('export').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));a.download='studs_review.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),3000)};
+el('neg').onchange=render;el('next').onclick=()=>{idx=(idx+1)%11;render()};el('prev').onclick=()=>{idx=(idx+10)%11;render()};
+const cases=__CASES__;
+function showCase(k){
+ const item=cases[k],p=item.point;
+ Array.from(el('cases').children).forEach((b,i)=>b.setAttribute('aria-pressed',i===k));
+ el('ts').textContent='侧视 V14 · '+(item.side_pts_ms/1000).toFixed(2)+' 秒';
+ el('tt').textContent='俯视 V16 · '+(item.top_pts_ms/1000).toFixed(2)+' 秒';
+ el('tr').textContent='参考帧 · '+p+' · '+(p[0]==='N'?'不计入 11 颗':'目标点，需核实工艺信号');
+ for(const t of ['side','top','ref'])el(t+'Frame').src=pics[p+'_'+t+'.jpg'];
+}
+cases.forEach((c,k)=>button('cases',(c.point[0]==='N'?'排除点 ':'目标点 ')+c.point,()=>showCase(k)));showCase(1);
+document.onkeydown=e=>{if(e.key==='ArrowRight')el('next').click();if(e.key==='ArrowLeft')el('prev').click()};render();
+</script></html>

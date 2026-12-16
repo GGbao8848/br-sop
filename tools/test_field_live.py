@@ -64,6 +64,7 @@ class Streaming(unittest.TestCase):
         self.assertFalse(live.side_stalled(12.047))
         self.assertTrue(live.side_stalled(12.501))
 
+    @patch("live_sop.COUNT",11)
     def test_removal_needs_two_clear_views_and_stable_return(self):
         change=Changeover()
         pose=np.zeros((11,2))
@@ -116,6 +117,7 @@ class Streaming(unittest.TestCase):
                 self.assertIn("piece-0002",(s.out/"review.html").read_text(encoding="utf8"))
                 self.assertEqual(json.loads((a.out/"summary.json").read_text(encoding="utf8"))["missing"],[])
 
+    @patch("live_sop.COUNT",11)
     def test_stop_drains_trailing_action_and_resets(self):
         with tempfile.TemporaryDirectory() as tmp,patch("live_sop.Model",return_value=SimpleNamespace(loc=SimpleNamespace())), \
                 patch("live_sop.write_clip",side_effect=OSError("test")):

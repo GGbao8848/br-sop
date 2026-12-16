@@ -441,50 +441,129 @@ class Pipeline:
                     break
 
 
-class PipelineManager:
-    """每次启动使用独立 Pipeline，旧线程只退出，不干扰新画面。"""
+class CameraRuntime:
+    """单路相机的状态、画面和 Pipeline。"""
 
-    def __init__(self, state: AppState, broker: FrameBroker):
-        self.state = state
-        self.broker = broker
-        self.lock = threading.Lock()
-        self.current = None
+    def __init__(self, cam_id, name):
+        self.id = str(cam_id)
+        self.name = str(name or cam_id)
+        self.state = AppState()
+        self.broker = FrameBroker()
+        self.pipeline = None
         self.conf = 0.30
 
     def start(self, source, model_path, device, conf, iou, names, fallback_size=640):
+        self.stop()
+        pipeline = Pipeline(self.state, self.broker)
+        try:
+            pipeline.start(
+                source, model_path, device, conf, iou, names, fallback_size
+            )
+        except Exception:
+            pipeline.stop()
+            raise
+        self.pipeline = pipeline
+        self.conf = conf
+
+    def stop(self):
+        if self.pipeline is not None:
+            self.pipeline.stop()
+            self.pipeline = None
+        self.broker.clear()
+        self.state.update(
+            phase="idle",
+            error="",
+            detections=[],
+            camera_fps=0.0,
+            processed_fps=0.0,
+            infer_ms=0.0,
+            frames=0,
+        )
+
+    def set_conf(self, conf):
+        self.conf = conf
+        if self.pipeline is not None:
+            self.pipeline.conf = conf
+
+    def snapshot(self):
+        data = self.state.snapshot()
+        data["id"] = self.id
+        data["name"] = self.name
+        return data
+
+
+class CameraManager:
+    """管理 1-2 路相机，每路独立采集/推理/画面。"""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cameras = {}
+        self.conf = 0.30
+        self.model = ""
+        self.device = ""
+
+    def start(self, configs, model_path, device, conf, iou, names, fallback_size=640):
+        """configs: [{id, name, source}, ...]；返回 {cam_id: error}。"""
         with self.lock:
-            old = self.current
-            self.current = None
-            if old is not None:
-                old.stop()
-            pipeline = Pipeline(self.state, self.broker)
-            try:
-                pipeline.start(
-                    source, model_path, device, conf, iou, names, fallback_size
-                )
-            except Exception:
-                pipeline.stop()
-                raise
-            self.current = pipeline
+            self._stop_all_locked()
+            runtimes = {}
+            errors = {}
+            for cfg in configs:
+                runtime = CameraRuntime(cfg["id"], cfg.get("name"))
+                try:
+                    runtime.start(
+                        cfg["source"],
+                        model_path,
+                        device,
+                        conf,
+                        iou,
+                        names,
+                        fallback_size,
+                    )
+                except Exception as exc:
+                    runtime.state.update(
+                        phase="error",
+                        error=str(exc),
+                        model=Path(model_path).name,
+                        device=device,
+                        size=int(fallback_size),
+                    )
+                    errors[runtime.id] = str(exc)
+                runtimes[runtime.id] = runtime
+            self.cameras = runtimes
             self.conf = conf
+            self.model = Path(model_path).name
+            self.device = device
+            return errors
+
+    def _stop_all_locked(self):
+        for runtime in self.cameras.values():
+            runtime.stop()
+        self.cameras = {}
 
     def stop(self):
         with self.lock:
-            old = self.current
-            self.current = None
-            if old is not None:
-                old.stop()
+            self._stop_all_locked()
 
     def set_conf(self, conf):
         with self.lock:
             self.conf = conf
-            if self.current is not None:
-                self.current.conf = conf
+            for runtime in self.cameras.values():
+                runtime.set_conf(conf)
+
+    def get(self, cam_id):
+        with self.lock:
+            return self.cameras.get(cam_id)
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                cam_id: runtime.snapshot()
+                for cam_id, runtime in self.cameras.items()
+            }
 
 
-state = AppState()
-broker = FrameBroker()
-manager = PipelineManager(state, broker)
+manager = CameraManager()
 
 SETTINGS = {
     "model": "yolox_s.onnx",
@@ -515,7 +594,9 @@ def build_source(payload):
         raise ValueError("source 必须是 RTSP 地址或存在的视频文件")
 
     ip = str(payload.get("ip") or "").strip()
-    user = str(payload.get("user") or "admin").strip() or "admin"
+    user = str(payload.get("user") or "").strip()
+    if not user:
+        raise ValueError("请输入相机账号")
     password = str(payload.get("password") or os.environ.get("CAMERA_PASSWORD") or "")
     channel = str(payload.get("channel") or "102").strip()
     try:
@@ -553,14 +634,72 @@ def api_config():
             "default_model": SETTINGS["model"],
             "default_device": SETTINGS["device"],
             "default_conf": SETTINGS["conf"],
+            "default_cameras": [
+                {
+                    "id": "cam1",
+                    "name": "机位 1",
+                    "ip": os.getenv("BRSOP_CAM1_IP", ""),
+                    "port": 554,
+                    "user": os.getenv("BRSOP_CAMERA_USER", ""),
+                    "channel": "102",
+                    "enabled": True,
+                },
+                {
+                    "id": "cam2",
+                    "name": "机位 2",
+                    "ip": os.getenv("BRSOP_CAM2_IP", ""),
+                    "port": 554,
+                    "user": os.getenv("BRSOP_CAMERA_USER", ""),
+                    "channel": "102",
+                    "enabled": True,
+                },
+            ],
         }
     )
 
 
 @app.get("/api/status")
 def api_status():
-    data = state.snapshot()
-    data["has_env_password"] = bool(os.environ.get("CAMERA_PASSWORD"))
+    cameras = manager.snapshot()
+    states = list(cameras.values())
+
+    def any_phase(phase):
+        return any(cam.get("phase") == phase for cam in states)
+
+    if not states:
+        phase = "idle"
+    elif any_phase("running"):
+        phase = "running"
+    elif any_phase("connecting"):
+        phase = "connecting"
+    elif any_phase("error"):
+        phase = "error"
+    else:
+        phase = "idle"
+
+    errors = [cam.get("error", "") for cam in states if cam.get("error")]
+    primary = cameras.get("cam1") or (states[0] if states else {})
+    data = {
+        "phase": phase,
+        "error": "；".join(errors),
+        "cameras": cameras,
+        "model": primary.get("model", manager.model),
+        "device": primary.get("device", manager.device),
+        "conf": manager.conf,
+        "has_env_password": bool(os.environ.get("CAMERA_PASSWORD")),
+    }
+    # 兼容旧版单机位字段
+    for key in (
+        "size",
+        "resolution",
+        "camera_fps",
+        "processed_fps",
+        "infer_ms",
+        "detections",
+        "frames",
+        "last_frame_ms",
+    ):
+        data[key] = primary.get(key)
     return jsonify(data)
 
 
@@ -568,7 +707,6 @@ def api_status():
 def api_start():
     payload = request.get_json(silent=True) or {}
     try:
-        source = build_source(payload)
         model_name = str(payload.get("model") or SETTINGS["model"])
         if Path(model_name).name != model_name or not model_name.lower().endswith(".onnx"):
             raise ValueError("模型名不合法")
@@ -581,8 +719,48 @@ def api_start():
         conf = min(max(conf, 0.01), 0.99)
         size = int(payload.get("size") or SETTINGS["size"])
 
-        manager.start(
-            source,
+        raw_cameras = payload.get("cameras")
+        if raw_cameras is None:
+            # 兼容旧版单机位请求
+            raw_cameras = [
+                {
+                    "id": "cam1",
+                    "name": "机位 1",
+                    "source": payload.get("source"),
+                    "ip": payload.get("ip"),
+                    "port": payload.get("port"),
+                    "user": payload.get("user"),
+                    "password": payload.get("password"),
+                    "channel": payload.get("channel"),
+                }
+            ]
+        if not isinstance(raw_cameras, list) or not raw_cameras:
+            raise ValueError("至少启用一个机位")
+        if len(raw_cameras) > 2:
+            raise ValueError("当前最多支持 2 个机位")
+
+        configs = []
+        seen = set()
+        for index, cam in enumerate(raw_cameras):
+            if not isinstance(cam, dict):
+                raise ValueError("机位配置格式不正确")
+            cam_id = str(cam.get("id") or f"cam{index + 1}")
+            if cam_id not in ("cam1", "cam2"):
+                raise ValueError("机位 ID 只能是 cam1 或 cam2")
+            if cam_id in seen:
+                raise ValueError(f"机位 ID 重复: {cam_id}")
+            seen.add(cam_id)
+            source = build_source(cam)
+            configs.append(
+                {
+                    "id": cam_id,
+                    "name": str(cam.get("name") or f"机位 {index + 1}"),
+                    "source": source,
+                }
+            )
+
+        errors = manager.start(
+            configs,
             model_path,
             device,
             conf,
@@ -590,7 +768,19 @@ def api_start():
             SETTINGS["names"],
             fallback_size=size,
         )
-        return jsonify({"ok": True, "state": state.snapshot()})
+        cameras = manager.snapshot()
+        if errors and len(errors) == len(configs):
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "error": "；".join(errors.values()),
+                        "cameras": cameras,
+                    }
+                ),
+                400,
+            )
+        return jsonify({"ok": True, "cameras": cameras, "errors": errors})
     except Exception as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
 
@@ -598,7 +788,7 @@ def api_start():
 @app.post("/api/stop")
 def api_stop():
     manager.stop()
-    return jsonify({"ok": True, "state": state.snapshot()})
+    return jsonify({"ok": True, "cameras": manager.snapshot()})
 
 
 @app.post("/api/settings")
@@ -614,7 +804,7 @@ def api_settings():
     return jsonify({"ok": True, "conf": conf})
 
 
-def mjpeg_generator():
+def mjpeg_generator(broker: FrameBroker):
     last_seq = -1
     while True:
         item = broker.wait_next(last_seq)
@@ -630,10 +820,14 @@ def mjpeg_generator():
         )
 
 
-@app.get("/video_feed")
-def video_feed():
+@app.get("/video_feed/<cam_id>")
+def video_feed(cam_id):
+    runtime = manager.get(cam_id)
+    if runtime is None:
+        return jsonify({"error": "机位不存在或未启动"}), 404
     response = Response(
-        mjpeg_generator(), mimetype="multipart/x-mixed-replace; boundary=frame"
+        mjpeg_generator(runtime.broker),
+        mimetype="multipart/x-mixed-replace; boundary=frame",
     )
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     response.headers["Pragma"] = "no-cache"
@@ -641,9 +835,12 @@ def video_feed():
     return response
 
 
-@app.get("/snapshot")
-def snapshot():
-    jpeg = broker.get()
+@app.get("/snapshot/<cam_id>")
+def snapshot(cam_id):
+    runtime = manager.get(cam_id)
+    if runtime is None:
+        return jsonify({"error": "机位不存在或未启动"}), 404
+    jpeg = runtime.broker.get()
     if jpeg is None:
         return jsonify({"error": "暂无画面"}), 404
     return Response(
@@ -686,8 +883,8 @@ def main():
 
     if args.source:
         try:
-            manager.start(
-                args.source,
+            errors = manager.start(
+                [{"id": "cam1", "name": "机位 1", "source": args.source}],
                 ROOT / args.model,
                 args.device,
                 args.conf,
@@ -695,6 +892,8 @@ def main():
                 SETTINGS["names"],
                 fallback_size=args.size,
             )
+            if errors:
+                print(f"[web] 自动启动失败: {errors}", flush=True)
         except Exception as exc:
             print(f"[web] 自动启动失败: {exc}", flush=True)
 

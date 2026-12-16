@@ -3,78 +3,174 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>br-sop · 实时检测</title>
+  <title>br-sop · 双机位实时检测</title>
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <span class="logo">br<span class="logo-dash">-</span>sop</span>
-      <span class="subtitle">YOLOX · OpenVINO 实时目标检测</span>
+      <span class="subtitle">双机位 · YOLOX · OpenVINO 实时目标检测</span>
     </div>
-    <div class="status" id="status">
+    <div class="status">
       <span class="dot idle" id="dot"></span>
       <span id="statusText">未启动</span>
     </div>
   </header>
 
   <main class="layout">
-    <section class="viewer">
-      <div class="video-shell">
-        <img id="stream" alt="实时检测画面" hidden>
-        <div class="placeholder" id="placeholder">
-          <div class="placeholder-mark">▣</div>
-          <h2>等待开始检测</h2>
-          <p>在右侧填写相机信息，点击“开始检测”</p>
-        </div>
-        <div class="hud hud-left" id="hud" hidden>
-          <span id="hudFps">-- FPS</span>
-          <span id="hudInfer">-- ms</span>
-          <span id="hudRes">--</span>
-        </div>
-        <div class="hud hud-right" id="hudRight" hidden>
-          <span id="hudModel">--</span>
-          <span id="hudDevice">--</span>
-          <span id="hudSize">--</span>
-        </div>
-        <div class="error-banner" id="errorBanner" hidden></div>
+    <section class="main-column">
+      <div class="camera-grid">
+        <article class="camera-card" id="cam1Card">
+          <header class="camera-head">
+            <div class="camera-title">
+              <span class="cam-index">01</span>
+              <h2>机位 1</h2>
+              <span class="cam-status"><i class="dot idle" id="cam1Dot"></i><span id="cam1StatusText">未启用</span></span>
+            </div>
+            <button class="btn ghost small" id="cam1Snapshot" disabled>截图</button>
+          </header>
+          <div class="video-shell">
+            <img id="cam1Stream" alt="机位 1 实时画面" hidden>
+            <div class="placeholder" id="cam1Placeholder">
+              <div class="placeholder-mark">▣</div>
+              <h2 id="cam1PlaceholderTitle">等待开始</h2>
+              <p id="cam1PlaceholderText">在右侧配置机位后开始检测</p>
+            </div>
+            <div class="hud hud-left" id="cam1Hud" hidden>
+              <span id="cam1HudFps">-- FPS</span>
+              <span id="cam1HudInfer">-- ms</span>
+              <span id="cam1HudRes">--</span>
+            </div>
+            <div class="hud hud-right" id="cam1HudRight" hidden>
+              <span id="cam1HudModel">--</span>
+              <span id="cam1HudDevice">--</span>
+              <span id="cam1HudSize">--</span>
+            </div>
+            <div class="error-banner" id="cam1Error" hidden></div>
+          </div>
+          <dl class="camera-stats">
+            <div><dt>相机帧率</dt><dd id="cam1StatCam">--</dd></div>
+            <div><dt>检测帧率</dt><dd id="cam1StatProc">--</dd></div>
+            <div><dt>推理耗时</dt><dd id="cam1StatInfer">--</dd></div>
+            <div><dt>累计帧数</dt><dd id="cam1StatFrames">--</dd></div>
+          </dl>
+        </article>
+
+        <article class="camera-card" id="cam2Card">
+          <header class="camera-head">
+            <div class="camera-title">
+              <span class="cam-index">02</span>
+              <h2>机位 2</h2>
+              <span class="cam-status"><i class="dot idle" id="cam2Dot"></i><span id="cam2StatusText">未启用</span></span>
+            </div>
+            <button class="btn ghost small" id="cam2Snapshot" disabled>截图</button>
+          </header>
+          <div class="video-shell">
+            <img id="cam2Stream" alt="机位 2 实时画面" hidden>
+            <div class="placeholder" id="cam2Placeholder">
+              <div class="placeholder-mark">▣</div>
+              <h2 id="cam2PlaceholderTitle">机位 2 未启用</h2>
+              <p id="cam2PlaceholderText">在右侧勾选启用后配置第二台相机</p>
+            </div>
+            <div class="hud hud-left" id="cam2Hud" hidden>
+              <span id="cam2HudFps">-- FPS</span>
+              <span id="cam2HudInfer">-- ms</span>
+              <span id="cam2HudRes">--</span>
+            </div>
+            <div class="hud hud-right" id="cam2HudRight" hidden>
+              <span id="cam2HudModel">--</span>
+              <span id="cam2HudDevice">--</span>
+              <span id="cam2HudSize">--</span>
+            </div>
+            <div class="error-banner" id="cam2Error" hidden></div>
+          </div>
+          <dl class="camera-stats">
+            <div><dt>相机帧率</dt><dd id="cam2StatCam">--</dd></div>
+            <div><dt>检测帧率</dt><dd id="cam2StatProc">--</dd></div>
+            <div><dt>推理耗时</dt><dd id="cam2StatInfer">--</dd></div>
+            <div><dt>累计帧数</dt><dd id="cam2StatFrames">--</dd></div>
+          </dl>
+        </article>
       </div>
-      <div class="viewer-actions">
-        <button id="snapshotBtn" class="btn ghost" disabled>保存截图</button>
-        <span class="hint">建议使用子码流 102 / H.264 / 720p，延迟最低</span>
-      </div>
+
+      <section class="card detection-card">
+        <div class="card-head">
+          <h3>检测结果</h3>
+          <span class="hint">每路独立显示</span>
+        </div>
+        <div class="det-columns">
+          <div class="det-column">
+            <div class="det-column-head"><span>机位 1</span><span class="badge" id="cam1Count">0</span></div>
+            <ul class="det-list" id="cam1Det"><li class="empty">暂无目标</li></ul>
+          </div>
+          <div class="det-column">
+            <div class="det-column-head"><span>机位 2</span><span class="badge" id="cam2Count">0</span></div>
+            <ul class="det-list" id="cam2Det"><li class="empty">暂无目标</li></ul>
+          </div>
+        </div>
+      </section>
     </section>
 
     <aside class="panel">
       <section class="card">
-        <h3>相机连接</h3>
-        <label class="field">IP 地址
-          <input id="ip" value="192.168.1.64" spellcheck="false" autocomplete="off">
-        </label>
-        <div class="row">
-          <label class="field">端口
-            <input id="port" type="number" value="554" min="1" max="65535">
+        <h3>机位连接</h3>
+
+        <div class="cam-config" id="cam1Config">
+          <label class="switch"><input type="checkbox" id="cam1Enabled" checked> <span>启用机位 1</span></label>
+          <label class="field">IP 地址
+            <input id="cam1Ip" value="" spellcheck="false" autocomplete="off">
           </label>
-          <label class="field">码流
-            <select id="channel">
-              <option value="102" selected>102 子码流</option>
-              <option value="101">101 主码流</option>
-            </select>
-          </label>
+          <div class="row">
+            <label class="field">端口
+              <input id="cam1Port" type="number" value="554" min="1" max="65535">
+            </label>
+            <label class="field">码流
+              <select id="cam1Channel">
+                <option value="102" selected>102 子码流</option>
+                <option value="101">101 主码流</option>
+              </select>
+            </label>
+          </div>
+          <div class="row">
+            <label class="field">用户名
+              <input id="cam1User" value="" spellcheck="false" autocomplete="off">
+            </label>
+            <label class="field">密码
+              <input id="cam1Password" type="password" placeholder="相机密码" autocomplete="off">
+            </label>
+          </div>
         </div>
-        <div class="row">
-          <label class="field">用户名
-            <input id="user" value="admin" spellcheck="false" autocomplete="off">
+
+        <div class="config-divider"></div>
+
+        <div class="cam-config disabled" id="cam2Config">
+          <label class="switch"><input type="checkbox" id="cam2Enabled"> <span>启用机位 2</span></label>
+          <label class="field">IP 地址
+            <input id="cam2Ip" value="" spellcheck="false" autocomplete="off" disabled>
           </label>
-          <label class="field">密码
-            <input id="password" type="password" placeholder="相机密码" autocomplete="off">
-          </label>
+          <div class="row">
+            <label class="field">端口
+              <input id="cam2Port" type="number" value="554" min="1" max="65535" disabled>
+            </label>
+            <label class="field">码流
+              <select id="cam2Channel" disabled>
+                <option value="102" selected>102 子码流</option>
+                <option value="101">101 主码流</option>
+              </select>
+            </label>
+          </div>
+          <div class="row">
+            <label class="field">用户名
+              <input id="cam2User" value="" spellcheck="false" autocomplete="off" disabled>
+            </label>
+            <label class="field">密码
+              <input id="cam2Password" type="password" placeholder="相机密码" autocomplete="off" disabled>
+            </label>
+          </div>
         </div>
-        <p class="hint" id="passwordHint">密码只发送到本机后端，不写入磁盘。</p>
-        <div class="actions">
-          <button id="startBtn" class="btn primary">开始检测</button>
-          <button id="stopBtn" class="btn ghost" disabled>停止</button>
-        </div>
+
+        <p class="hint" id="passwordHint">密码只发送到本机后端，不写入磁盘。机位 2 默认未启用。</p>
       </section>
 
       <section class="card">
@@ -88,27 +184,16 @@
         <label class="field slider-field">置信度 <span id="confValue" class="mono">0.30</span>
           <input id="conf" type="range" min="0.05" max="0.95" step="0.05" value="0.30">
         </label>
-        <p class="hint">切换模型或设备后，点“开始检测”会重启并生效；置信度实时生效。</p>
+        <p class="hint">双路共用同一模型和设备；切换后点“开始检测”重启生效，置信度实时生效。</p>
       </section>
 
-      <section class="card detections-card">
-        <div class="card-head">
-          <h3>检测结果</h3>
-          <span class="badge" id="detCount">0</span>
+      <section class="card actions-card">
+        <div class="actions">
+          <button id="startBtn" class="btn primary">开始双路检测</button>
+          <button id="stopBtn" class="btn ghost" disabled>停止</button>
         </div>
-        <ul class="det-list" id="detList">
-          <li class="empty">暂无目标</li>
-        </ul>
-      </section>
-
-      <section class="card stats-card">
-        <h3>运行状态</h3>
-        <dl class="stats">
-          <div><dt>相机帧率</dt><dd id="statCam">--</dd></div>
-          <div><dt>检测帧率</dt><dd id="statProc">--</dd></div>
-          <div><dt>推理耗时</dt><dd id="statInfer">--</dd></div>
-          <div><dt>累计帧数</dt><dd id="statFrames">--</dd></div>
-        </dl>
+        <div class="form-error" id="formError" hidden></div>
+        <p class="hint" id="startHint">机位 2 默认未启用；配置好第二台相机后勾选。</p>
       </section>
     </aside>
   </main>

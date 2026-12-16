@@ -43,9 +43,9 @@ if ($cap.State -ne 'Installed') {
 }
 $rule = 'OpenSSH-Server-In-TCP'
 if (Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue) {
-    Set-NetFirewallRule -Name $rule -Enabled True -Action Allow -LocalAddress $server.IPAddressToString -RemoteAddress $client.IPAddressToString
+    Set-NetFirewallRule -Name $rule -Enabled True -Action Allow -Profile Any -LocalAddress $server.IPAddressToString -RemoteAddress $client.IPAddressToString
 } else {
-    New-NetFirewallRule -Name $rule -DisplayName 'OpenSSH Server (sshd)' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 22 -LocalAddress $server.IPAddressToString -RemoteAddress $client.IPAddressToString
+    New-NetFirewallRule -Name $rule -DisplayName 'OpenSSH Server (sshd)' -Direction Inbound -Action Allow -Profile Any -Protocol TCP -LocalPort 22 -LocalAddress $server.IPAddressToString -RemoteAddress $client.IPAddressToString
 }
 Set-Service -Name sshd -StartupType Automatic
 Start-Service sshd
@@ -55,7 +55,7 @@ Get-NetFirewallRule -Name $rule | Get-NetFirewallAddressFilter
 ssh-keygen -lf "$env:ProgramData\ssh\ssh_host_ed25519_key.pub"
 ~~~
 
-核对服务状态为 Running，监听端口为 22。上面的规则只允许指定地址，若另有允许端口 22 的规则，需一并核对。不要关闭防火墙或做公网端口映射。切回日常 Windows 用户运行 whoami 确认登录账号。相机账号与 Windows 账号相互独立。
+核对服务状态为 Running，监听端口为 22。上面的规则只允许指定地址，若另有允许端口 22 的规则，需一并核对。不要关闭防火墙或做公网端口映射。如有多台维护机，请逐台核对来源限制，详见 [局域网访问与防火墙排查](lan-access-firewall.md)。切回日常 Windows 用户运行 whoami 确认登录账号。相机账号与 Windows 账号相互独立。
 
 ## 从笔记本验收连接
 

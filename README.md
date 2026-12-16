@@ -82,6 +82,7 @@ run_web.bat --model your_model.onnx --names data.yaml
 - [完整验证报告：训练/推理实测、NVIDIA 训练流程、交付与许可证说明](README_交付方案.md)
 - [本推理机配置与实测报告（Intel Arc 130T，2026-12-02）](docs/inference-machine-report.md)
 - [从相机接入到 YOLOX 实时检测：完整流程（海康 + OpenVINO，2026-12-09）](docs/camera-rtsp-yolox-setup.md)
+- [局域网访问与防火墙排查（同交换机 ping/网页超时）](docs/lan-access-firewall.md)
 
 ## 许可证
 
