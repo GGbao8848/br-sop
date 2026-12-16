@@ -2,6 +2,7 @@
 import json
 import tempfile
 import time
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -12,6 +13,51 @@ from live_sop import Changeover, Live, VIEWS, window, table_visible
 
 
 class Streaming(unittest.TestCase):
+    def test_record_queue_preserves_order(self):
+        from field_station import Recorder
+        release=threading.Event()
+        written=[]
+        def slow(frame):
+            release.wait(3)
+            written.append(frame)
+        with tempfile.TemporaryDirectory() as tmp,patch("field_station.cv.VideoWriter") as writer:
+            writer.return_value.write.side_effect=slow
+            rec=Recorder(Path(tmp),0,"side")
+            try:
+                for i in range(5):rec.write(i,i*.04,40*i)
+                self.assertEqual(written,[])
+            finally:
+                release.set()
+                rec.close()
+            self.assertEqual(written,list(range(5)))
+            self.assertEqual(len((Path(tmp)/"side_clock.csv").read_text().splitlines()),6)
+
+    def test_blocked_archive_does_not_delay_decisions(self):
+        release=threading.Event()
+        def slow(*args):
+            release.wait(4)
+        def identify(models,event,*args):
+            event.update(geometry="P01",joint="P01",state="hit",reason="")
+        with tempfile.TemporaryDirectory() as tmp,patch("live_sop.evaluate_event",identify), \
+             patch("live_sop.write_clip",side_effect=slow):
+            live=Live()
+            session=Session(Path(tmp),0)
+            piece=live.piece=Piece(session,1)
+            live.session=session
+            empty={v:[] for v in VIEWS}
+            try:
+                for i in range(2):
+                    live.slots.acquire()
+                    live.tasks.put(("event",piece,i,set(),False,empty,empty))
+                self.assertEqual(live.feedback.get(timeout=2)[1],"hit")
+                self.assertEqual(live.feedback.get(timeout=2)[1],"repeat")
+                self.assertEqual(live.checked,{"P01"})
+                done=live.stop()
+                self.assertFalse(done.wait(.05))
+            finally:release.set()
+            self.assertTrue(done.wait(5))
+            self.assertEqual([e["state"] for e in piece.events],["hit","repeat"])
+
     def test_top_clock_lead_does_not_split_side_pulse(self):
         live=Live()
         live.last_packet["side"]=(12.,1000,10.)

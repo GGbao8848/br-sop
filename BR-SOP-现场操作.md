@@ -21,3 +21,19 @@
 ## 本地原片验收
 
 在未开始采集的窗口点「选择回放」，选择原始采集目录，再按「开始」。目录须包含 `side.mp4`、`top.mp4` 及各自的 `_clock.csv` 并保留原始目录名。回放输出另存，不改原片。核对分轮请使用 `timeline.jsonl` 中的 open、display、gap、close 和 eof 记录。display 记录了界面实际显示的绿色编号。
+
+## 部署与性能复测
+
+默认使用 102 子码流及 OpenVINO CPU。相机设置中仍可选择 101。确认新目标时提示音响一次，可在前端关闭。灯光触发只显示正在确认，双路判定成立后才更新绿色编号。录像、截图和片段异步写入。若出现积压或写入异常，应核查原片和报告是否完整。
+
+切换推理机时先在本机配置好模型和私有标定文件，再在项目目录执行以下 PowerShell 命令。选择实际列出的 Intel 设备，例如 GPU.0。设备不可用会提示启动失败。
+
+~~~powershell
+.venv-yolox/Scripts/python.exe -c "import openvino as ov; print(ov.Core().available_devices)"
+$env:BRSOP_DEVICE="GPU.0"
+.venv-yolox/Scripts/python.exe tools/field_station.py
+~~~
+
+仅工具模型切换设备。视频解码、配准与录像仍使用当前软件实现。恢复 CPU 时在当前终端设置 `$env:BRSOP_DEVICE="CPU"`，再启动程序。
+
+性能复测请在空闲机器运行 `.venv-yolox/Scripts/python.exe tools/benchmark_station.py 原始采集目录`。该命令使用真实界面回放及双路录像写入，结果保存在新回放目录的 benchmark.json。回放按可用算力运行，耗时不含模型启动。write_call_ms 衡量调用线程的耗时，异步版本只包含入队。frame_to_tile_ms 从读到动作中心帧计时，包含后续帧等待，不含现场网络延时。
