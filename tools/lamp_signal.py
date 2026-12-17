@@ -3,6 +3,23 @@ import cv2 as cv
 import numpy as np
 
 
+def demo_light(image, box):
+    """Demo only: a compact red highlight, even when clipped by compression."""
+    x,y,u,v=np.rint(box).astype(int)
+    h,w=v-y,u-x
+    if h<100 or w<12 or w>h:return False
+    roi=image[max(0,y+int(.32*h)):y+int(.78*h),max(0,x+int(.22*w)):x+int(.78*w)]
+    if not roi.size:return False
+    b,g,r=cv.split(roi)
+    red=cv.subtract(r,cv.max(b,g))
+    n,labels,stats,_=cv.connectedComponentsWithStats(((red>38)&(r>135)).astype(np.uint8))
+    for k in range(1,n):
+        _,_,dx,dy,area=stats[k]
+        if 3<=area<=max(40,.002*h*h) and max(dx,dy)<=.11*h:
+            if np.any((labels==k)&(r>=204)&(red>=50)):return True
+    return False
+
+
 def _spots(image, box):
     x, y, u, v = np.rint(box).astype(int)
     w, h = u-x, v-y

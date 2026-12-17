@@ -7,19 +7,41 @@ import time
 from field_review import Model, register, cv, np, VIEWS
 from field_vision import associate, LABELS, COUNT, redness, movement
 from field_events import Piece, write_clip, atomic
-from lamp_signal import pulse
+from lamp_signal import pulse, demo_light
+
+DEMO=False
+
+def reset_side_reference(loc, image):
+    """Only seed tracking from this round's stable load, never a prior piece."""
+    loc.prior=loc.keyframe=None
+    if not DEMO or image is None:return
+    gray=cv.cvtColor(image,cv.COLOR_BGR2GRAY)
+    result=loc.wide_fit(gray)
+    if result is None or loc.keyframe is not None:return
+    if loc.local_support>=12 and result[1]>=30:
+        mask=cv.warpPerspective(loc.mask,loc.prior,(1920,1080),flags=cv.INTER_NEAREST)
+        pts=cv.goodFeaturesToTrack(gray,500,.01,10,mask=mask)
+        if pts is not None and len(pts)>=60:
+            loc.keyframe=(gray,pts,loc.prior.copy())
 
 def align(side,top,at):
+    match=_align(side,top,at,10)
+    if match is None and DEMO:
+        return _align(side,top,at,18)
+    return match
+
+def _align(side,top,at,limit):
     # Compare changes in the two images over the same few seconds, allowing
     # for independent decode delays. No reliable peak means no green.
     s=np.asarray(side);t=np.asarray(top)
     if min(len(s),len(t))<36:return None
-    stop=min(at+.65,t[-1,0]-.42,s[-1,0])
-    start=max(stop-6,s[0,0],t[0,0]+.42)
+    margin=.42 if limit==10 else .74
+    stop=min(at+.65,t[-1,0]-margin,s[-1,0])
+    start=max(stop-6,s[0,0],t[0,0]+margin)
     if stop-start<1.2 or stop<at-.7:return None
     times=np.arange(start,stop,.04)
     a=np.interp(times,s[:,0],s[:,1])
-    shifts=np.arange(-10,11)*.04
+    shifts=np.arange(-limit,limit+1)*.04
     b=np.interp(times[None,:]+shifts[:,None],t[:,0],t[:,1])
     a-=a.mean();b-=b.mean(1,keepdims=True)
     if a.std()<.12:return None
@@ -53,7 +75,12 @@ def table_visible(view, img):
     b,g,r=cv.split(small.astype(np.int16))
     green=(g>24)&(g<155)&(g-r>7)&(g-b>2)
     metal=(b>90)&(np.abs(g-r)<9)&(np.abs(g-b)<10)
-    return bool(min(q.mean() for q in np.hsplit(green,3))>.84 and metal.mean()<.035)
+    thirds=[q.mean() for q in np.hsplit(green,3)]
+    if min(thirds)>.84 and metal.mean()<.035:return True
+    # Side-view edge glare can wash out the right third. Only tolerate it
+    # when the rest of the bench is uniformly green with no visible part.
+    return bool(view=="side" and min(thirds[:2])>.94 and thirds[2]>.71
+                and metal.mean()<.008 and g.std()<15 and (g-r).mean()>12)
 
 
 class Changeover:
@@ -159,6 +186,10 @@ def judge(models,frames,event,extra,context=(),center=0.):
         proof=None
         if key in LABELS[:COUNT] and event["votes"]==9:
             proof=pulse(context,center,boxes["side"][4])
+        if not proof and DEMO and key in LABELS[:COUNT]:
+            lit=[demo_light(img,box) for img,box in zip(frames["side"],boxes["side"])]
+            if sum(lit)>=3 and any(a and b for a,b in zip(lit,lit[1:])):
+                proof={"demo_only":True,"lit_frames":sum(lit)}
         if not proof:
             return "工具灯信号偏弱，需人工核对"
         event["lamp_pulse"]=proof
@@ -381,6 +412,8 @@ class Live:
                 return
             hint=self.hint
             red=redness(img,hint[1]) if hint and -.1<=arrival-hint[0]<.65 else 0
+            if DEMO and red<3 and hint and -.1<=arrival-hint[0]<.35 and demo_light(img,hint[1]):
+                red=3
             if self.hits and at-self.hits[-1][0]>.28:
                 self.queue_light()
             if red>=3:
@@ -430,7 +463,7 @@ class Live:
                     if kind=="open":
                         if self.models is None:self.models={v:Model(v) for v in VIEWS}
                         loc=self.models["side"].loc
-                        loc.prior=loc.keyframe=None
+                        reset_side_reference(loc,args[-1].get("side"))
             except Exception as exc:
                 if kind=="event":self.slots.release()
                 self.problem("判定异常，请复核 · "+type(exc).__name__)

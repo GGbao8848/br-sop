@@ -17,6 +17,7 @@ import webbrowser
 from field_review import CFG, COUNT, HOME, Model, VIEWS, cv, folder, np, register, resize, run
 from field_vision import CAL, LABELS
 import field_secret
+import live_sop
 from live_sop import Live
 from field_events import Session, atomic
 from datetime import datetime
@@ -319,7 +320,7 @@ def history():
         folder_name=path.parent.name
         if not folder_name.replace("-","").isascii() or not folder_name.replace("-","").isalnum():continue
         count=len(list(path.parent.glob("piece-*/summary.json")))
-        label={"production":"现场生产","replay":"录像回放","live":"历史留证","capture":"历史录像"}.get(folder_name[23:])
+        label={"demo":"演示 · 不作验收","production":"现场生产","replay":"录像回放","live":"历史留证","capture":"历史录像"}.get(folder_name[23:])
         if not label:continue
         stamp=datetime.strptime(folder_name[:15],"%Y%m%d-%H%M%S").strftime("%Y-%m-%d　%H:%M:%S")
         rows.append(f'<a href="{folder_name}/review.html">{stamp}　{label}　{str(count)+" 轮" if count else "记录"}</a>')
@@ -369,7 +370,7 @@ class App:
         self.audit_view=None
         self.session=None
         self.root=root
-        root.title("BR-SOP   /   生产检测 · 双路留证")
+        root.title("BR-SOP   /   演示 · 不作验收" if live_sop.DEMO else "BR-SOP   /   生产检测 · 双路留证")
         root.geometry("1240x750")
         root.minsize(980,650)
         root.configure(bg="#eef2f5")
@@ -420,7 +421,7 @@ class App:
         def btn(f,t,cmd,style="TButton"):
             b=ttk.Button(f,text=t,command=cmd,style=style);b.pack(side="left",padx=4,pady=5);return b
         bar=row(pad=12)
-        lab(bar,"BR-SOP  /  生产检测",font=("Microsoft YaHei UI",18,"bold"))
+        lab(bar,"BR-SOP  /  演示 · 不作验收" if live_sop.DEMO else "BR-SOP  /  生产检测",font=("Microsoft YaHei UI",18,"bold"))
         lab(bar,"反向件   ·   双路视觉确认   ·   不控制产线")
         btn(bar,"相机设置",self.toggle_settings)
         self.show_side=tk.BooleanVar(value=False)
@@ -589,9 +590,11 @@ class App:
             self.connection_error=""
             self.save_after_connect=not self.replay and self.remember.get()
             self.stop=threading.Event()
-            self.out=folder("replay" if self.replay else "production")
+            self.out=folder("demo" if live_sop.DEMO else "replay" if self.replay else "production")
             self.start_time=time.monotonic()
-            self.session=Session(self.out,self.start_time,"录像回放 · "+self.replay.name if self.replay else "现场生产",wall)
+            source="录像回放 · "+self.replay.name if self.replay else "现场生产"
+            if live_sop.DEMO:source="演示 · 不作验收"+(" · 回放" if self.replay else "")
+            self.session=Session(self.out,self.start_time,source,wall)
             self.last_report=self.out/"review.html"
             self.audit_view=None
             self.live.start(self.session)
@@ -725,9 +728,11 @@ if __name__=="__main__":
     parser=argparse.ArgumentParser()
     parser.add_argument("--replay",type=Path)
     parser.add_argument("--accept",action="store_true")
+    parser.add_argument("--demo",action="store_true",help="演示专用弱灯模式，单独归档")
     parser.add_argument("--history",action="store_true")
     parser.add_argument("--channel",choices=("101","102"),default="102")
     args=parser.parse_args()
+    live_sop.DEMO=args.demo
     if args.history:
         history()
         raise SystemExit()
