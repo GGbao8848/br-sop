@@ -25,9 +25,10 @@ import argparse
 
 TITLES={"side":"侧视","top":"俯视"}
 LAMP_ONLY=False
+CURRENT_BLUE="#1466bd"
 
 def point_colors(ok,current=False):
-    if current and not ok:return ("#1466bd","#ffffff")
+    if current and not ok:return (CURRENT_BLUE,"#ffffff")
     return ("#158353","#ffffff") if ok else ("#ffda67","#463511")
 
 class StudPlan(tk.Canvas):
@@ -38,6 +39,9 @@ class StudPlan(tk.Canvas):
         self.size=None
         self.good=None
         self.expected=None
+        self.requested=(frozenset(),None)
+        self.bind("<Map>",self.repaint,add="+")
+        self.bind("<Configure>",self.repaint,add="+")
         try:
             points=json.loads((CAL/"production.json").read_text(encoding="utf-8-sig"))
             img=cv.imdecode(np.fromfile(CAL/"production.png",dtype=np.uint8),cv.IMREAD_COLOR)
@@ -52,8 +56,14 @@ class StudPlan(tk.Canvas):
             return
 
     def draw(self,good,expected=None):
+        self.requested=(frozenset(good),expected)
+        self.repaint()
+
+    def repaint(self,event=None):
+        if self.source is None or not self.winfo_ismapped():return
         width,height=self.winfo_width(),self.winfo_height()
-        if width<100 or height<80 or self.source is None:return
+        if width<100 or height<80:return
+        good,expected=self.requested
         if self.size==(width,height) and self.good==good and self.expected==expected:return
         if self.size!=(width,height):
             self.size=(width,height)
@@ -72,7 +82,8 @@ class StudPlan(tk.Canvas):
         for code,(u,v) in self.positions.items():
             x=width/2+(u-.5)*self.w
             y=height/2+(v-.5)*self.h
-            bg,fg=point_colors(code in good,code==expected)
+            ok=code in good
+            bg,fg=point_colors(ok)
             dx,dy=(0,-2) if v<.5 else (0,2)
             if code=="P09":dx,dy=2.6,.8
             if code=="P06":dx,dy=2.6,-.6
@@ -87,6 +98,10 @@ class StudPlan(tk.Canvas):
             self.create_rectangle(a-1.23*s,b-.73*s,a+1.23*s,b+.73*s,
                                   fill=bg,outline=dark,width=2,tags="marker")
             self.create_text(a,b,text=code,font=("Consolas",-s,"bold"),fill=fg,tags="marker")
+            if code==expected and not ok:
+                outer=r+max(5,s*.36)
+                self.create_oval(x-outer,y-outer,x+outer,y+outer,outline=CURRENT_BLUE,
+                                 width=max(4,round(s*.22)),tags=("marker","current"))
 
 def endpoint(host,channel,user,pwd):
     ip=ipaddress.IPv4Address(host.strip())
@@ -474,7 +489,8 @@ class App:
         self.audit_view=None
         self.session=None
         self.root=root
-        root.title("BR-SOP   /   演示 · 不作验收" if live_sop.DEMO else "BR-SOP   /   生产检测 · 双路留证")
+        label="演示" if live_sop.DEMO else "生产检测"
+        root.title(f"BR-SOP   /   {label} · 双路留证")
         root.geometry("1240x750")
         root.minsize(980,650)
         root.configure(bg="#eef2f5")
@@ -528,7 +544,7 @@ class App:
         def btn(f,t,cmd,style="TButton"):
             b=ttk.Button(f,text=t,command=cmd,style=style);b.pack(side="left",padx=4,pady=5);return b
         bar=row(pad=12)
-        lab(bar,"BR-SOP  /  演示 · 不作验收" if live_sop.DEMO else "BR-SOP  /  生产检测",font=("Microsoft YaHei UI",18,"bold"))
+        lab(bar,"BR-SOP  /  "+("演示" if live_sop.DEMO else "生产检测"),font=("Microsoft YaHei UI",18,"bold"))
         lab(bar,"俯视定位 · 侧视红灯 · 按序检测 · 不控制产线" if LAMP_ONLY else "反向件   ·   双路视觉确认   ·   不控制产线")
         btn(bar,"相机设置",self.toggle_settings)
         self.show_side=tk.BooleanVar(value=False)
@@ -570,9 +586,13 @@ class App:
             heading.pack(fill="x",padx=12,pady=5)
             if v=="side":self.left_heading=heading
             tk.Label(a,textvariable=self.status[v],bg="#102334",fg="white",anchor="w").pack(side="bottom",fill="x",pady=7,padx=12)
-            self.images[v]=tk.Label(a,bg="#0b1925",fg="#9cb3c1",text="等待连接")
+            # The plan is a static calibration image, not a camera frame.
+            # Share the panel, not the live Label whose pixels are cleared on stop.
+            body=tk.Frame(a,bg="#0b1925")
+            body.pack(expand=True,fill="both")
+            self.images[v]=tk.Label(body,bg="#0b1925",fg="#9cb3c1",text="等待连接")
             self.images[v].pack(expand=True,fill="both")
-        self.plan=StudPlan(self.images["side"])
+            if v=="side":self.plan=StudPlan(body)
         if self.plan.source is None:
             self.show_side.set(True)
             toggle.config(state="disabled",text="点位图不可用")
@@ -603,7 +623,7 @@ class App:
         else:
             self.plan.place(x=0,y=0,relwidth=1,relheight=1)
             self.left_heading.config(text="螺柱点位图   ·   与俯视同向")
-            self.plan.draw(self.live.checked.copy())
+            self.plan.repaint()
 
     def toggle_settings(self):
         if self.settings.winfo_manager():self.settings.pack_forget()
@@ -618,7 +638,10 @@ class App:
             expected=piece.next_target(good) if piece and self.live.session and not (waiting or hold) else None
             wrong_order=self.live.last_state=="out_of_order"
             last_note=self.live.note
-        if not self.show_side.get():self.plan.draw(good,expected)
+        if self.mode in ("生产中","回放中"):
+            self.plan.draw(good,expected)
+        else:
+            self.plan.draw(())
         title="等待上件" if waiting else f"第 {number} 轮"
         self.total.config(text=f"{title}    已确认  {len(good)} / {COUNT}")
         warning=self.live.warning
@@ -777,6 +800,7 @@ class App:
             self.status[v].set("离线")
         self.finishing=self.live.stop(incomplete,reason)
         self.busy("归档中")
+        self.plan.draw(())
 
     def open(self):
         if self.last_report:webbrowser.open(self.last_report.as_uri())
