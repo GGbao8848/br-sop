@@ -76,7 +76,8 @@ class Session:
 
 
 class Piece:
-    def __init__(self, session, number, at=None):
+    def __init__(self, session, number, at=None, point_order=None):
+        self.point_order = point_order
         self.session, self.number = session, number
         self.out = session.out/f"piece-{number:04d}"
         self.events = []
@@ -88,17 +89,50 @@ class Piece:
         self.issues = set()
         self.gaps = []
 
+    def next_target(self, accepted):
+        if self.point_order is None:
+            return None
+        return next((code for code in self.point_order if code not in accepted), None)
+
+    def check_action(self, event):
+        """Single decision worker, before logging or queuing screenshots.
+
+        Use this piece's logged prefix, never the slower archive or current UI.
+        Rejected observations cannot be credited when their turn comes later.
+        """
+        good = self.decided.copy()
+        key = event["geometry"]
+        expected = self.next_target(good)
+        if event["state"] == "hit":
+            if key in good:
+                event["state"] = "repeat"
+            elif self.point_order is not None and key not in self.point_order:
+                event.update(state="unknown", reason="非有效目标编号，需复核")
+            elif self.point_order is not None and key != expected:
+                event.update(state="out_of_order", reason=f"跳号：应测 {expected}，实测 {key}，未计入")
+            else:
+                good.add(key)
+        info = {}
+        if self.point_order is not None:
+            info = dict(expected=expected, next_expected=self.next_target(good))
+            event.update(info)
+        return good, info
+
     def publish(self):
         self.out.mkdir(exist_ok=True)
         plain = [{k:v for k,v in r.items() if not k.endswith("Pic")} for r in self.events]
         missing=sorted(set(LABELS[:COUNT])-self.checked)
-        pending=bool(missing or self.issues or self.gaps or any(e["state"]=="unknown" for e in self.events))
+        pending=bool(missing or self.issues or self.gaps or any(
+            e["state"] in ("unknown","out_of_order") for e in self.events))
         data = dict(source=self.session.source, run=f"第 {self.number} 轮 · {self.status}",
                     number=self.number,begin=self.begin,end=self.end,status=self.status,
                     checked=sorted(self.checked),needs_review=pending,
-                    target_count=COUNT, missing=sorted(set(LABELS[:COUNT])-self.checked),
+                    target_count=COUNT, missing=missing,
                     events=plain, gaps=self.gaps, issues=sorted(self.issues),
                     incomplete=bool(self.issues or self.gaps or (self.end and missing)))
+        if self.point_order is not None:
+            data.update(point_order=self.point_order, next_expected=self.next_target(self.checked),
+                        order_errors=sum(e["state"] == "out_of_order" for e in self.events))
         if plain:
             temp = self.out/"events.tmp"
             with temp.open("w", encoding="utf-8-sig", newline="") as f:

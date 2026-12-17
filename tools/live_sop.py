@@ -239,6 +239,7 @@ def evaluate_event(models,event,targets,buf,strong):
 class Live:
     change_type=Changeover
     lamp_only=False
+    point_order=None
 
     def __init__(self):
         self.lock=threading.Lock()
@@ -268,6 +269,7 @@ class Live:
         self.checked=set()
         self.gap_count=0
         self.note="等待双路确认"
+        self.last_state=None
         self.buffers={v:deque(maxlen=68) for v in VIEWS}
         self.motion={v:deque(maxlen=180) for v in VIEWS}
         self.previous={v:deque(maxlen=4) for v in VIEWS}
@@ -314,7 +316,7 @@ class Live:
                         self.number+=1
                         self.clear(stamp)
                         self.warning=""
-                        self.piece=Piece(self.session,self.number,stamp)
+                        self.piece=Piece(self.session,self.number,stamp,self.point_order)
                         self.piece.gaps.extend(self.wait_gaps)
                         self.piece.issues.update(self.wait_issues)
                         self.gap_count=len(self.wait_gaps)
@@ -478,8 +480,6 @@ class Live:
                     self.process(piece,*args)
                 else:
                     self.archives.put(job)
-                    if kind=="open" and self.lamp_only and self.models is None:
-                        self.models={"top":Model("top")}
                     if kind=="open" and not self.lamp_only:
                         if self.models is None:self.models={v:Model(v) for v in VIEWS}
                         loc=self.models["side"].loc
@@ -540,17 +540,17 @@ class Live:
         event,images,pairs=self.evaluate(piece,at,strong,suspended,buf,motion)
         event["time"]=piece.session.stamp(at)
         key=event["geometry"]
-        if event["state"]=="hit" and key in piece.decided:event["state"]="repeat"
-        good=piece.decided.copy()
-        if event["state"]=="hit":good.add(key)
+        good,order_info=piece.check_action(event)
         # Only a compact decision record is on the critical path.
         piece.session.log("action",at,number=piece.number,checked=sorted(good),
                           state=event["state"],point=event["joint"],reason=event["reason"],
-                          strong_frames=event.get("strong_frames"),lamp_pulse=event.get("lamp_pulse"))
+                          strong_frames=event.get("strong_frames"),lamp_pulse=event.get("lamp_pulse"),
+                          **order_info)
         piece.decided=good
         with self.lock:
             if self.piece is piece:
                 self.checked=good.copy()
+                self.last_state=event["state"]
                 self.pulse_until=0
                 self.note=("待复核 · "+event["reason"] if event["state"]=="unknown" else
                            event["reason"] or key+(" 已确认过，不重复计数" if event["state"]=="repeat" else " 红灯与俯视确认" if self.lamp_only else " 双路确认"))

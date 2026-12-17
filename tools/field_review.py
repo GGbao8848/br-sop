@@ -31,7 +31,7 @@ def register(loc,view,img):
     return np.float32(result["points"]+result["exclude"]),result["inliers"]
 
 class Model:
-    def __init__(self,view):
+    def __init__(self,view,detector=None):
         if not COUNT:raise ValueError("缺少本机标定配置 field_private.json")
         self.view=view
         self.loc=SideLocator() if view=="side" else Locator(CAL)
@@ -42,7 +42,10 @@ class Model:
             raise ValueError(f"OpenVINO 找不到 {self.device}，可用设备 {core.available_devices}")
         options={"PERFORMANCE_HINT":"LATENCY"}
         if self.device=="CPU":options["INFERENCE_NUM_THREADS"]=4
-        self.net=core.compile_model(str(ROOT/f"tool_{view}_1214_v1.onnx"),self.device,options)
+        if detector is None:
+            # Historical dual-detector modes still use their original exports.
+            detector=str(ROOT/f"tool_{view}_1214_v1.onnx")
+        self.net=core.compile_model(detector,self.device,options)
     def predict(self,raw):
         small=cv.resize(raw,(1280,720))
         boxes,scores,_,_=detect(self.net,self.net.output(0),small,640,.5 if self.view=="side" else .3,.45)

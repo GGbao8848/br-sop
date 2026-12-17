@@ -26,7 +26,8 @@ import argparse
 TITLES={"side":"侧视","top":"俯视"}
 LAMP_ONLY=False
 
-def point_colors(ok):
+def point_colors(ok,current=False):
+    if current and not ok:return ("#1466bd","#ffffff")
     return ("#158353","#ffffff") if ok else ("#ffda67","#463511")
 
 class StudPlan(tk.Canvas):
@@ -36,6 +37,7 @@ class StudPlan(tk.Canvas):
         self.source=None
         self.size=None
         self.good=None
+        self.expected=None
         try:
             points=json.loads((CAL/"production.json").read_text(encoding="utf-8-sig"))
             img=cv.imdecode(np.fromfile(CAL/"production.png",dtype=np.uint8),cv.IMREAD_COLOR)
@@ -49,10 +51,10 @@ class StudPlan(tk.Canvas):
         except (OSError,ValueError,TypeError,cv.error):
             return
 
-    def draw(self,good):
+    def draw(self,good,expected=None):
         width,height=self.winfo_width(),self.winfo_height()
         if width<100 or height<80 or self.source is None:return
-        if self.size==(width,height) and self.good==good:return
+        if self.size==(width,height) and self.good==good and self.expected==expected:return
         if self.size!=(width,height):
             self.size=(width,height)
             h,w=self.source.shape[:2]
@@ -63,13 +65,14 @@ class StudPlan(tk.Canvas):
             self.delete("all")
             self.create_image(width/2,height/2,image=self.photo)
         self.good=good
+        self.expected=expected
         self.delete("marker")
         s=max(11,min(23,round(self.w/45)))
         dark="#091925"
         for code,(u,v) in self.positions.items():
             x=width/2+(u-.5)*self.w
             y=height/2+(v-.5)*self.h
-            bg,fg=point_colors(code in good)
+            bg,fg=point_colors(code in good,code==expected)
             dx,dy=(0,-2) if v<.5 else (0,2)
             if code=="P09":dx,dy=2.6,.8
             if code=="P06":dx,dy=2.6,-.6
@@ -465,7 +468,7 @@ def replay_frames(folder):
 
 
 class App:
-    def __init__(self,root,replay=None,accept=False):
+    def __init__(self,root,replay=None,accept=False,point_order=None):
         self.replay=replay
         self.accept=accept
         self.audit_view=None
@@ -491,7 +494,7 @@ class App:
         self.images={}
         if LAMP_ONLY:
             from lamp_demo import LampLive
-            self.live=LampLive()
+            self.live=LampLive(point_order)
         else:self.live=Live()
         self.tiles=[]
         self.finishing=None
@@ -526,7 +529,7 @@ class App:
             b=ttk.Button(f,text=t,command=cmd,style=style);b.pack(side="left",padx=4,pady=5);return b
         bar=row(pad=12)
         lab(bar,"BR-SOP  /  演示 · 不作验收" if live_sop.DEMO else "BR-SOP  /  生产检测",font=("Microsoft YaHei UI",18,"bold"))
-        lab(bar,"俯视定位   ·   侧视红灯   ·   不控制产线" if LAMP_ONLY else "反向件   ·   双路视觉确认   ·   不控制产线")
+        lab(bar,"俯视定位 · 侧视红灯 · 按序检测 · 不控制产线" if LAMP_ONLY else "反向件   ·   双路视觉确认   ·   不控制产线")
         btn(bar,"相机设置",self.toggle_settings)
         self.show_side=tk.BooleanVar(value=False)
         self.sound=tk.BooleanVar(value=True)
@@ -579,7 +582,8 @@ class App:
         title=tk.Frame(footer,bg="#eef2f5");title.pack(fill="x",pady=(0,8))
         self.total=lab(title,"",font=("Microsoft YaHei UI",15,"bold"))
         self.outcome=lab(title,"",fg="#365064")
-        tk.Label(title,text="黄色  未测 / 待确认      绿色  已确认",bg="#eef2f5",fg="#35505d").pack(side="right")
+        legend="蓝色 当前应测    黄色 待确认    绿色 已确认" if LAMP_ONLY else "黄色  未测 / 待确认      绿色  已确认"
+        tk.Label(title,text=legend,bg="#eef2f5",fg="#35505d").pack(side="right")
         strip=tk.Frame(footer,bg="#eef2f5");strip.pack(fill="x")
         for i,code in enumerate(LABELS[:COUNT]):
             strip.columnconfigure(i,weight=1,uniform="points")
@@ -610,7 +614,11 @@ class App:
             good=self.live.checked.copy()
             waiting,hold=self.live.change.waiting,self.live.change.hold
             number=self.live.number
-        if not self.show_side.get():self.plan.draw(good)
+            piece=self.live.piece
+            expected=piece.next_target(good) if piece and self.live.session and not (waiting or hold) else None
+            wrong_order=self.live.last_state=="out_of_order"
+            last_note=self.live.note
+        if not self.show_side.get():self.plan.draw(good,expected)
         title="等待上件" if waiting else f"第 {number} 轮"
         self.total.config(text=f"{title}    已确认  {len(good)} / {COUNT}")
         warning=self.live.warning
@@ -618,24 +626,25 @@ class App:
         if self.live.gap_count:warning=warning or f"本件有 {self.live.gap_count} 处时间跳变，需复核"
         if any(c.delay>.65 for c in self.cams.values()):
             warning=warning or "画面积压，注意录像完整性"
-        note="已捕获动作，正在确认…" if time.monotonic()<self.live.pulse_until else self.live.note
-        self.outcome.config(text=(warning+"  ·  "+note if warning else note),fg="#a93529" if warning else "#365064")
+        note="已捕获动作，正在确认…" if time.monotonic()<self.live.pulse_until else last_note
+        self.outcome.config(text=(warning+"  ·  "+note if warning else note),fg="#a93529" if warning or wrong_order else "#365064")
         while not self.live.feedback.empty():
             part,state=self.live.feedback.get()
             if part is self.live.piece and self.sound.get() and not self.replay:
                 if state=="hit":self.root.bell()
         for code,(cell,num,state) in zip(LABELS,self.tiles):
             ok=code in good
-            bg,fg=point_colors(ok)
+            bg,fg=point_colors(ok,code==expected)
             if cell.cget("bg")==bg:continue
             cell.config(bg=bg)
             num.config(bg=bg,fg=fg)
-            state.config(bg=bg,fg=fg,text="✓ 已确认" if ok else "待确认")
+            state.config(bg=bg,fg=fg,text="✓ 已确认" if ok else "当前应测" if code==expected else "待确认")
 
         if self.session and self.audit_view!=(waiting,number,good):
             green=[code for code,(cell,_,_) in zip(LABELS,self.tiles) if cell.cget("bg")=="#158353"]
             self.session.log("display",self.live.last_at,number=number,waiting=waiting,green=green)
             self.audit_view=(waiting,number,good)
+        return expected
 
     def busy(self,mode):
         self.mode=mode
@@ -663,8 +672,13 @@ class App:
         threading.Thread(target=job,daemon=True).start()
 
     def load(self):
-        self.models={v:Model(v) for v in VIEWS if not LAMP_ONLY or v=="top"}
-        self.ui.put(("ready",f"模型已就绪 · {self.models['top'].device} · 默认 102 子码流，按开始后自动分轮"))
+        if LAMP_ONLY:
+            self.models={"top":self.live.prepare_models()}
+            label=self.live.detector_name
+        else:
+            self.models={v:Model(v) for v in VIEWS}
+            label="模型"
+        self.ui.put(("ready",f"{label} 已就绪 · {self.models['top'].device} · 默认 102 子码流，按开始后自动分轮"))
 
     def select_source(self):
         if self.replay:
@@ -700,10 +714,12 @@ class App:
             self.start_time=time.monotonic()
             source="录像回放 · "+self.replay.name if self.replay else "现场生产"
             if live_sop.DEMO:source="演示 · 不作验收"+(" · 回放" if self.replay else "")
-            if LAMP_ONLY:source+=" · 俯视定位 / 侧视红灯"
+            if LAMP_ONLY:source+=" · 俯视定位 / 侧视红灯 / 按序检测"
             self.session=Session(self.out,self.start_time,source,wall)
             self.last_report=self.out/"review.html"
             self.audit_view=None
+            if LAMP_ONLY:
+                self.session.log("setup",self.start_time,detector=self.live.detector_name,point_order=self.live.point_order)
             self.live.start(self.session)
             self.cams={v:Camera(v,urls[v],self.stop,self.ui,self.models.get(v)) for v in VIEWS}
             for v,c in self.cams.items():
@@ -716,7 +732,9 @@ class App:
         except Exception as e:
             if self.live.session:self.disconnect(True)
             self.msg.set(str(e) if isinstance(e,ValueError) else "启动失败，请检查磁盘、模型和相机设置")
-            if self.accept:self.root.after(300,self.quit)
+            if self.accept:
+                self.connection_error=self.msg.get()
+                self.root.after(300,self.quit)
 
     def play(self):
         cams=self.cams
@@ -775,8 +793,10 @@ class App:
                 self.connection_error=t
                 if self.live.session:self.disconnect(True)
             elif kind=="error":
+                if self.accept:self.connection_error=t
                 if self.live.session:self.disconnect(True)
                 elif self.accept:self.root.after(300,self.quit)
+                elif LAMP_ONLY and self.mode=="准备中":messagebox.showerror("顺序检测启动失败",t)
             elif kind=="ready":
                 self.busy("就绪")
                 if self.accept:self.root.after(100,self.connect.invoke)
@@ -809,7 +829,7 @@ class App:
             self.photos[v]=tk.PhotoImage(data=data,format="PPM")
             label.configure(image=self.photos[v],text="")
             self.status[v].set(info)
-        self.show_points()
+        expected=self.show_points()
         if self.mode in ("生产中","回放中"):
             if self.save_after_connect and online==2 and not self.stop.is_set():
                 self.save_after_connect=False
@@ -819,8 +839,11 @@ class App:
             self.clock.set(f"{self.mode}  {elapsed//60:02}:{elapsed%60:02}")
             piece=self.live.piece
             if online<2 and not self.replay:self.msg.set("等待双路画面 · 信号中断会自动重连，保留当前进度")
+            elif piece and LAMP_ONLY:
+                if self.live.change.hold:self.msg.set("暂停确认 · 等待双路恢复，保留本轮")
+                elif expected:self.msg.set(f"请测 {expected}　｜　跳号不计，轮到时请重新检测")
+                elif len(self.live.checked)==COUNT:self.msg.set("视觉点位已齐 · 不作放行判定")
             elif piece:
-                events=piece.events
                 remaining="  ".join(k for k in LABELS[:COUNT] if k not in self.live.checked)
                 status="待确认　"+remaining if remaining else "视觉点位已齐 · 不作放行判定"
                 self.msg.set(status+"　｜　"+self.live.note)
@@ -842,6 +865,7 @@ if __name__=="__main__":
     parser.add_argument("--accept",action="store_true")
     parser.add_argument("--demo",action="store_true",help="演示专用弱灯模式，单独归档")
     parser.add_argument("--lamp-demo",action="store_true",help="俯视定位，侧视仅检测红灯")
+    parser.add_argument("--point-order",help="仅 --lamp-demo：全部目标编号，逗号分隔；默认按编号递增")
     parser.add_argument("--history",action="store_true")
     parser.add_argument("--channel",choices=("101","102"),default="102")
     args=parser.parse_args()
@@ -851,8 +875,11 @@ if __name__=="__main__":
         history()
         raise SystemExit()
     if args.accept and not args.replay:parser.error("--accept 只接受离线录像")
+    if args.point_order is not None and not LAMP_ONLY:parser.error("--point-order 仅适用于 --lamp-demo")
     window=tk.Tk()
     if args.accept:window.attributes("-alpha",0)
-    app=App(window,args.replay,args.accept)
+    try:app=App(window,args.replay,args.accept,args.point_order)
+    except ValueError as exc:parser.error(str(exc))
     app.inputs["channel"].set(args.channel)
     window.mainloop()
+    if args.accept and app.connection_error:parser.error(app.connection_error)

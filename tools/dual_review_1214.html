@@ -33,7 +33,7 @@ figcaption{padding:5px 12px;font-size:13px}svg{display:block;width:100%}
 <footer>时间为各自录像时间或采集时钟。视觉点位不能证明接触、扭矩或操作合格。无候选时也要对照人工记录检查漏报。导出仅包含本页所选轮次的文字数据，不含图像。</footer></main>
 <script>
 const sets=/*DATA*/;
-const $=id=>document.getElementById(id),states={hit:"首次",repeat:"重复",other:"非目标",unknown:"待复核"};
+const $=id=>document.getElementById(id),states={hit:"首次",repeat:"重复",other:"非目标",unknown:"待复核",out_of_order:"跳号"};
 const ids=Array.from({length:sets[0].target_count||sets[0].events.filter(e=>e.state==="hit").length},(_,i)=>"P"+String(i+1).padStart(2,'0'));
 const time=n=>n==null?"未配对":(n/1000).toFixed(2)+" s";
 for(const [i,s] of sets.entries())$('set').add(new Option((s.source||"历史录像")+" · "+(s.run||s.vs+" / "+s.vt),i));
@@ -48,9 +48,15 @@ if(current.begin){
  }
 }
 let events=current.events,hits=events.filter(e=>e.state==='hit').map(e=>e.geometry),missing=ids.filter(id=>!hits.includes(id));
-$('stat').innerHTML=[["亮灯候选",events.length],["不同目标",hits.length+" / "+ids.length],...["repeat","other","unknown"].map(v=>[states[v],events.filter(e=>e.state===v).length])].map(([k,n])=>'<div>'+k+'<strong>'+n+'</strong></div>').join("");
+const counts=current.point_order?["out_of_order","repeat","other","unknown"]:["repeat","other","unknown"];
+$('stat').innerHTML=[["亮灯候选",events.length],[current.point_order?"按序确认":"不同目标",hits.length+" / "+ids.length],...counts.map(v=>[states[v],events.filter(e=>e.state===v).length])].map(([k,n])=>'<div>'+k+'<strong>'+n+'</strong></div>').join("");
 const gaps=current.gaps||[];
-$('alert').textContent=(current.incomplete?(current.issues?.join("、")||"采集中断，本轮不完整")+"。 ":"")+"未确认的目标　"+(missing.join("、")||"无")+"　｜　"+(gaps.length?"发现 "+gaps.length+" 段时间缺口 · "+gaps.slice(0,5).map(([v,a,b])=>(v==="side"?"侧":"俯")+" "+time(a)+"–"+time(b)).join("，")+"。请回看两路，不能据此认定漏做。":current.gaps?"未检测到超过 75 ms 的帧间隔，仍需人工核对。":"历史样本未自动检查时钟。");
+$('alert').textContent=(current.incomplete?(current.issues?.join("、")||"本轮未完成")+"。 ":"")+"未确认的目标　"+(missing.join("、")||"无")+"　｜　"+(gaps.length?"发现 "+gaps.length+" 段时间缺口 · "+gaps.slice(0,5).map(([v,a,b])=>(v==="side"?"侧":"俯")+" "+time(a)+"–"+time(b)).join("，")+"。请回看两路，不能据此认定漏做。":current.gaps?"未检测到超过 75 ms 的帧间隔，仍需人工核对。":"历史样本未自动检查时钟。");
+if(current.point_order){
+  const order=current.point_order.join(" → ");
+  const warning=current.order_errors?"有跳号，需复核。":"";
+  $('alert').textContent=warning+"规定顺序："+order+"。 "+$('alert').textContent;
+}
 $('list').replaceChildren();
 events.forEach((e,i)=>{let b=document.createElement("button");b.innerHTML="<span>"+(i+1)+"　"+time(e.side_ms)+"</span><b>"+states[e.state]+" "+(e.geometry.startsWith("P")?e.geometry:"")+"</b>";b.onclick=()=>select(i);$('list').appendChild(b)});
 const start=Number(location.hash.slice(1))-1;
@@ -74,7 +80,8 @@ $('heading').textContent=e?"#"+(i+1)+"　"+states[e.state]+"　"+(e.joint||""):"
 if(e?.mode==="lamp-demo"){
   const lamp="侧视红灯 "+e.lamp_pulse.lit_frames+" 帧";
   const top=e.votes===3?"俯视 3 帧一致":"俯视待确认";
-  $('details').textContent=[e.time,"演示",lamp,top,e.reason].filter(Boolean).join("　·　");
+  const step=e.expected && e.state!=="out_of_order"?"当时应测 "+e.expected:"";
+  $('details').textContent=[e.time,"演示",lamp,top,step,e.reason].filter(Boolean).join("　·　");
 }else{
   $('details').textContent=e?(e.time?e.time+"　":"")+(e.reason||"窗口支持 "+e.votes+" / 9")+"　·　对时相关度 "+(e.correlation??"不足"):"请检查工具是否入镜、指示灯是否可见及相机方向";
 }

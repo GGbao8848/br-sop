@@ -12,7 +12,7 @@ from field_events import Session
 from live_sop import Live
 
 
-def benchmark(src, *, pace_writes=False):
+def benchmark(src, *, pace_writes=False, point_order=None):
     frames, starts, displays, actions, writes = {}, {}, [], [], []
     replay, process, log = station.replay_frames, Live.process, Session.log
     start = None
@@ -54,8 +54,9 @@ def benchmark(src, *, pace_writes=False):
             patch.object(Session, "log", trace):
         root = station.tk.Tk()
         root.attributes("-alpha", 0)
-        app = station.App(root, src, True)
+        app = station.App(root, src, True, point_order)
         root.mainloop()
+    if app.connection_error:raise RuntimeError(app.connection_error)
     if not writes or app.live.warning:
         raise RuntimeError(app.live.warning or "No recording samples")
     elapsed = perf_counter()-start
@@ -87,7 +88,10 @@ if __name__ == "__main__":
     mode.add_argument("--demo", action="store_true")
     mode.add_argument("--lamp-demo", action="store_true")
     parser.add_argument("--pace-writes", action="store_true", help="Wait if accelerated replay outruns encoders")
+    parser.add_argument("--point-order", help="Comma-separated target order for --lamp-demo")
     args = parser.parse_args()
+    if args.point_order is not None and not args.lamp_demo:
+        parser.error("--point-order requires --lamp-demo")
     station.LAMP_ONLY = args.lamp_demo
     live_sop.DEMO = args.demo or args.lamp_demo
-    print(benchmark(args.recording.resolve(), pace_writes=args.pace_writes))
+    print(benchmark(args.recording.resolve(), pace_writes=args.pace_writes, point_order=args.point_order))

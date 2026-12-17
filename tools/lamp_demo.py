@@ -3,7 +3,7 @@ import time
 import numpy as np
 
 from lamp_spot import lamp
-from field_vision import COUNT, LABELS
+from field_vision import COUNT, LABELS, ROOT, ov
 from field_review import Model, register
 from live_sop import Changeover, Live, evidence, table_visible, window
 
@@ -41,6 +41,50 @@ class TopChange(Changeover):
             action="loaded" if self.waiting else "resumed"
             self.waiting=self.hold=False
             return action
+
+
+TOOL_DIR = ROOT / "models" / "tool_detection"
+
+
+def detector_file(directory):
+    """Do not guess from dates, mtimes, nested backups or legacy files."""
+    try:
+        files = sorted(p for p in directory.iterdir()
+                       if p.is_file() and p.suffix.lower() == ".onnx")
+    except FileNotFoundError:
+        files = []
+    except OSError as exc:
+        raise ValueError(f"无法读取工具模型目录：{directory}") from exc
+    if not files:
+        raise ValueError(f"请在 {directory} 放入一个俯视工具检测模型（.onnx）")
+    if len(files) > 1:
+        names = "、".join(p.name for p in files)
+        raise ValueError(f"{directory} 只能保留一个 .onnx，目前有：{names}")
+    return files[0]
+
+
+def read_detector(path):
+    try:
+        graph = ov.Core().read_model(str(path))
+    except RuntimeError as exc:
+        raise ValueError(f"无法读取 {path.name}，请检查 ONNX 是否完整") from exc
+    if (len(graph.inputs) != 1 or len(graph.outputs) != 1
+            or graph.input(0).partial_shape != ov.PartialShape([1, 3, 640, 640])
+            or graph.output(0).partial_shape != ov.PartialShape([1, 8400, 6])
+            or "images_bgr_topleft" not in graph.input(0).get_names()):
+        raise ValueError(f"{path.name} 不是本站单类 YOLOX 640 俯视模型，请按仓库导出格式检查输入和输出")
+    return graph
+
+
+def target_order(value=None):
+    """Use calibrated target IDs only, never distractors or position estimates."""
+    targets = tuple(LABELS[:COUNT])
+    if value is None:
+        return targets
+    order = tuple(code.strip().upper() for code in value.split(","))
+    if len(order) != len(targets) or set(order) != set(targets):
+        raise ValueError("--point-order 须且只能包含全部目标编号各一次：" + ",".join(targets))
+    return order
 
 
 def contact(box):
@@ -94,6 +138,23 @@ def decide(model,frames,event):
 class LampLive(Live):
     change_type=TopChange
     lamp_only=True
+
+    def __init__(self, point_order=None):
+        self.point_order = target_order(point_order)
+        super().__init__()
+
+    def prepare_models(self):
+        # Snapshot one graph at startup. Preview and judge have independent
+        # inference requests and private locator state, never two file choices.
+        path = detector_file(TOOL_DIR)
+        graph = read_detector(path)
+        try:
+            preview = Model("top", graph)
+            self.models = {"top": Model("top", graph)}
+        except RuntimeError as exc:
+            raise ValueError(f"无法编译 {path.name}，请检查推理设备及模型兼容性") from exc
+        self.detector_name = path.name
+        return preview
 
     def clear(self,at):
         super().clear(at)
@@ -159,6 +220,6 @@ class LampLive(Live):
         elif abs(event["side_ms"]-event["top_ms"])>125:
             event["reason"]="两路到帧时间差过大"
         else:
-            if self.models is None:self.models={"top":Model("top")}
+            if self.models is None:self.prepare_models()
             event["reason"]=decide(self.models["top"],top,event)
         return event,images,pairs
