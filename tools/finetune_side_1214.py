@@ -9,7 +9,8 @@ import cv2
 import numpy as np
 import torch
 
-sys.path.insert(0, str(Path.cwd()))
+# Historical GPU checkouts can still provide their CUDA-adapted engine.
+sys.path[:0] = [str(Path.cwd()), str(Path(__file__).resolve().parents[1] / "legacy" / "training")]
 import train_yolox_cpu as engine
 
 DATA = Path("datasets/sop_tool_side_1214")

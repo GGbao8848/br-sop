@@ -1,5 +1,7 @@
 # 推理机配置与实测报告（Intel Arc 130T）
 
+> 历史资料，不是当前部署步骤。现用入口见 [部署说明](../../README.md)。
+
 > 日期：2026-12-02  
 > 仓库基线：`964e747`（main）  
 > 定位：br-sop 推理机；训练在 NVIDIA 机器进行，本机不承担训练任务。
@@ -24,7 +26,7 @@
 | OpenCV | 5.1.0.95 |
 | NumPy | 2.4.6 |
 | PyYAML | 6.0.4 |
-| 虚拟环境 | `.venv-yolox`（`setup_yolox.bat` 创建） |
+| 虚拟环境 | `.venv-yolox`（`legacy/setup_yolox.bat` 创建） |
 
 OpenVINO 设备探测结果：
 
@@ -62,7 +64,7 @@ C:\Users\Admin\AppData\Roaming\uv\python\cpython-3.11.18-windows-x86_64-none
 - 测试命令：
 
 ```bat
-run_yolox_bench.bat
+legacy\benchmarks\run_yolox_bench.bat
 ```
 
 ## 4. 静态图基准结果
@@ -119,14 +121,14 @@ GPU 相对 CPU 的纯推理加速：YOLOX-S 约 **6.7×**，YOLOX-Tiny 约 **5.5
 ## 7. 复现与后续
 
 ```bat
-setup_yolox.bat
-run_yolox_bench.bat
+legacy\setup_yolox.bat
+legacy\benchmarks\run_yolox_bench.bat
 ```
 
 自定义模型验证：
 
 ```bat
-.venv-yolox\Scripts\python.exe yolox_bench.py --model your_model.onnx --size 640 --names person,helmet,vest
+.venv-yolox\Scripts\python.exe tools/yolox_bench.py --model your_model.onnx --size 640 --names person,helmet,vest
 ```
 
 后续在 NVIDIA 机器训练完成后，将同一尺寸的 ONNX 拷贝到本机，用上述命令复测 GPU FPS；若需要多路实时，建议补充 `AsyncInferQueue` 视频推理脚本。

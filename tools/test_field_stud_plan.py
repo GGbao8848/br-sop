@@ -218,7 +218,7 @@ class StationPlanTests(unittest.TestCase):
             patch.object(station.shutil,"disk_usage",return_value=SimpleNamespace(free=3*1024**3)),
             patch.object(station,"endpoint",return_value="camera fixture"),
             patch.object(station,"folder",return_value=Path("shift-fixture")),
-            patch.multiple(station,Camera=Mock(),Recorder=Mock(),Session=Mock()),
+            patch.multiple(station,Camera=Mock(return_value=Mock(delay=0.)),Recorder=Mock(),Session=Mock()),
         ):
             app.start()
         self.assertEqual(app.mode,"生产中")

@@ -13,11 +13,11 @@
     uv pip install --no-deps -e third_party/YOLOX
 
 数据准备（YOLOX 要求 data-root/annotations/*.json + data-root/images/train2017/*.jpg）:
-    python yolo2coco.py --data datasets/my_sop/data.yaml --split train \
+    python legacy/training/yolo2coco.py --data datasets/my_sop/data.yaml --split train \
         --out datasets/my_sop/annotations/train.json
 
 训练:
-    python train_yolox_cpu.py --model tiny --classes 3 --size 416 --epochs 100 --batch 8 \
+    python legacy/training/train_yolox_cpu.py --model tiny --classes 3 --size 416 --epochs 100 --batch 8 \
         --data-root datasets/my_sop --train-ann train.json --ckpt yolox_tiny.pth --out runs
 """
 import argparse
@@ -26,7 +26,7 @@ import sys
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "third_party" / "YOLOX"))
 
 import torch  # noqa: E402

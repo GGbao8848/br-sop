@@ -3,10 +3,10 @@
 """YOLOX + OpenVINO 实时视频检测 Web 前端（Flask + MJPEG）。
 
 启动：
-    .venv-yolox\\Scripts\\python.exe web_detect.py --open
+    .venv-yolox\\Scripts\\python.exe legacy/web/web_detect.py --open
 
 无相机时用本地视频测试：
-    .venv-yolox\\Scripts\\python.exe web_detect.py --source test.mp4 --open
+    .venv-yolox\\Scripts\\python.exe legacy/web/web_detect.py --source test.mp4 --open
 
 说明：
 - 取流、推理、画框都在后端线程完成，浏览器只接收 MJPEG 画面。
@@ -37,9 +37,9 @@ import cv2
 import openvino as ov
 from flask import Flask, Response, jsonify, request, send_from_directory
 
-ROOT = Path(__file__).resolve().parent
-WEB_DIR = ROOT / "web"
-sys.path.insert(0, str(ROOT))
+ROOT = Path(__file__).resolve().parents[2]
+WEB_DIR = Path(__file__).resolve().with_name("static")
+sys.path.insert(0, str(ROOT / "tools"))
 
 from yolox_bench import COCO_NAMES
 from yolox_rtsp import detect, draw
@@ -581,7 +581,7 @@ def list_models():
 def load_names(spec: str):
     if spec == "coco80":
         return SafeNames(COCO_NAMES)
-    from yolo2coco import parse_names
+    from class_names import parse_names
 
     return SafeNames(parse_names(spec))
 

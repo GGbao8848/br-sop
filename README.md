@@ -1,92 +1,32 @@
-# br-sop — YOLO + SOP 视觉检测（Apache-2.0 路线）
+# BR-SOP · Windows 工位检测部署
 
-基于 **YOLOX（Apache-2.0）** + **OpenVINO** 的 SOP 视觉检测方案，用于替代 Ultralytics YOLO11（AGPL-3.0），
-可交付客户而不触发 AGPL 源码开放义务。
+当前入口是仓库根目录的 [`run_lamp_demo.bat`](run_lamp_demo.bat)。它使用俯视相机定位工件和螺柱，侧视相机只看红灯，程序按固定编号顺序记点并保存每轮复核材料。不判断扭矩，不向产线发送放行指令。
 
-## 能力
+## 开班前
 
-- **训练**：YOLOX-Tiny / S，支持本地 CPU 训练，也支持 NVIDIA / 云 GPU 训练
-- **导出**：checkpoint → ONNX（CPU 即可，无需 NVIDIA）
-- **推理**：ONNX → OpenVINO，支持 Intel Arc GPU / CPU
-- **实时视频**：海康 RTSP → YOLOX/OpenVINO → 浏览器实时检测页面
-- **数据**：Ultralytics YOLO 格式 → YOLOX COCO json
-- **许可证**：YOLOX 代码与官方权重均为 Apache-2.0
+1. **先保留原部署。** 在独立目录准备候选分支；新目录验证通过前，不覆盖正在运行的工位目录。同一工位不要同时开启两个取流实例。
+2. **准备本机运行环境。** 启动脚本优先使用根目录 `.venv-station\Scripts\python.exe`（OpenVINO GPU）；没有它时使用 `.venv-yolox\Scripts\python.exe`（CPU）。如果选中的环境缺依赖或 GPU 不可用，先核对驱动和环境，不会自动切到另一套。新装准备带 Tk 的 CPython 3.11 x64，按 [固定依赖版本](tools/requirements-station.txt) 安装。无外网工位用内部批准的离线 wheels，例如在新测试目录创建 CPU 环境：
 
-## 快速开始
+   ```powershell
+   py -3.11 -m venv .venv-yolox
+   .\.venv-yolox\Scripts\python.exe -m pip install --no-index --find-links "<本机离线 wheel 目录>" -r tools\requirements-station.txt
+   ```
 
-```bash
-git clone --recursive https://github.com/GGbao8848/br-sop.git
-cd br-sop
-```
+3. **补齐本机资产。** 复制已验证的站点标定到 `datasets/sop_1214/calibration/`。把一个与本站导出格式兼容的俯视工具模型放入 [`models/tool_detection/`](models/tool_detection/README.md)，文件名可自定，必须只有一个 `.onnx`。不用复制侧视模型到此目录。启用左侧点位图还需要标定目录里的 `production.png` 和 `production.json`。
+4. **启动与复核。** 双击根目录 `run_lamp_demo.bat`，核对就绪提示里的模型及 CPU/GPU；在界面填写本机相机接入参数（默认 102 子码流），点击「开始」。顺序、跳号、换件、回放见 [班次操作与验收](docs/lamp-demo.md)。结果仍写入本机 `runs/field/`。
 
-Windows（Intel Arc / CPU 推理）：
-
-```bat
-setup_yolox.bat        :: 安装 OpenVINO + OpenCV
-run_yolox_bench.bat    :: 测 CPU / GPU 的 YOLOX FPS
-```
-
-自定义模型：
-
-```bash
-python yolox_bench.py --model your_model.onnx --size 640 --names person,helmet,vest
-```
-
-## 实时视频前端
-
-```bat
-run_web.bat
-```
-
-浏览器打开 <http://127.0.0.1:8000>，填写相机 IP / 用户名 / 密码，选择 **102 子码流**，点“开始检测”。页面支持：
-
-- YOLOX-S / Tiny 模型切换、GPU / CPU 切换、置信度实时调节
-- 实时 MJPEG 画面、检测框、相机 FPS / 推理耗时 / 分辨率
-- 检测结果列表与截图保存
-
-相机建议使用子码流（H.264 / 720p / 25fps）。密码只保存在内存，不写入磁盘；也可用 `CAMERA_PASSWORD` 环境变量提供。
-
-首次使用先运行 `run_yolox_bench.bat` 下载官方 ONNX，或把自定义模型放到仓库根目录。自定义类别：
-
-```bat
-run_web.bat --model your_model.onnx --names data.yaml
-```
-
-无相机时可用本地视频验证整条链路：
-
-```bat
-.venv-yolox\Scripts\python.exe web_detect.py --source test.mp4 --open
-```
-
-局域网其他设备访问：`run_web.bat --host 0.0.0.0`，然后打开 `http://<本机IP>:8000`。该服务未加登录认证，仅用于可信局域网调试。
+仓库只包含程序，不包含现场模型权重、标定资产、相机账号密码或录像。请通过已批准的内部渠道传送本机资产；不要提交到 Git。
 
 ## 目录
 
-| 文件 | 用途 |
-|---|---|
-| `yolox_bench.py` | YOLOX OpenVINO 推理基准（CPU/GPU，支持自定义 ONNX） |
-| `yolox_rtsp.py` | RTSP 命令行实时检测（海康/通用 RTSP） |
-| `web_detect.py` | Web 实时检测后端（Flask + MJPEG + OpenVINO） |
-| `web/` | Web 前端页面（HTML / CSS / JS，无构建） |
-| `yolo2coco.py` | YOLO 格式 → YOLOX COCO json |
-| `train_yolox_cpu.py` | 本地 CPU 训练（可配置模型/类别/尺寸/预训练权重） |
-| `export_yolox_onnx.py` | checkpoint → ONNX（CPU 即可） |
-| `setup_yolox.bat` / `run_yolox_bench.bat` / `run_web.bat` | Windows 一键环境、基准与实时 Web UI |
-| `third_party/YOLOX` | 官方 YOLOX 子模块（Apache-2.0） |
+| 路径 | 主要用途 |
+| --- | --- |
+| `run_lamp_demo.bat` | 当前工位唯一根目录启动入口 |
+| `tools/` | 桌面程序、双路录像、复核、推理依赖及本地验证脚本 |
+| `models/tool_detection/` | 按站部署的俯视检测模型目录，权重不入库 |
+| `deploy/` | 单独的运维维护工具；日常复核和开班不需要运行 |
+| `docs/` | 当前操作说明及历史文档 |
+| `legacy/` | 旧桌面入口、Web、通用基准、训练与导出工具 |
+| `third_party/YOLOX` | 保留原地址、路径和 Git 锁定版本；当前桌面入口不需要初始化 |
 
-> `yolo_bench.py`、`setup_arc.bat`、`run_bench.bat` 是早期 YOLO11（AGPL）对比用 PoC，
-> **不要放进交付物**。
-
-## 文档
-
-- [完整验证报告：训练/推理实测、NVIDIA 训练流程、交付与许可证说明](README_交付方案.md)
-- [本推理机配置与实测报告（Intel Arc 130T，2026-12-02）](docs/inference-machine-report.md)
-- [从相机接入到 YOLOX 实时检测：完整流程（海康 + OpenVINO，2026-12-09）](docs/camera-rtsp-yolox-setup.md)
-- [局域网访问与防火墙排查（同交换机 ping/网页超时）](docs/lan-access-firewall.md)
-
-## 许可证
-
-- 本项目代码：未附 LICENSE 文件，如需开源/授权请自行补充。
-- `third_party/YOLOX`：Apache-2.0，保留其 LICENSE。
-- 交付运行时依赖 OpenVINO / OpenCV（Apache-2.0 / MIT）。
-- 不要将 Ultralytics 代码、YOLO11 权重或其训练/导出的模型放入交付物。
+`datasets/`、`runs/`、原有虚拟环境仍放在原位置，不需要随此次整理移动。旧入口和迁移对照见 [legacy/README.md](legacy/README.md)，以前的验证和交付记录见 [归档索引](docs/archive/README.md)。

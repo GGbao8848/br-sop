@@ -62,7 +62,7 @@ def main():
     print(devices,flush=True)
     if not args.gpu:return
     if args.gpu not in devices or not args.gpu.startswith('GPU'):raise ValueError('请指定实际列出的 Intel GPU')
-    if subprocess.check_output(['git','status','--porcelain','--','tools','yolox_rtsp.py','yolox_bench.py']).strip():
+    if subprocess.check_output(['git','status','--porcelain','--','tools','run_lamp_demo.bat']).strip():
         raise ValueError('请在干净的代码版本上验收')
     now=datetime.now()
     result=dict(date=now.date().isoformat(),commit=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),

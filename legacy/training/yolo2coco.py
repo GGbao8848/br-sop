@@ -2,49 +2,29 @@
 
 用法示例:
     # 显式指定目录（coco128 这种没有 data.yaml 的）
-    python yolo2coco.py --images datasets/coco128/images/train2017 \
+    python legacy/training/yolo2coco.py --images datasets/coco128/images/train2017 \
         --labels datasets/coco128/labels/train2017 --names coco80 \
         --out datasets/coco128/annotations/train2017.json
 
     # 你自己的数据集（有 data.yaml）
-    python yolo2coco.py --data datasets/my_sop/data.yaml --split train \
+    python legacy/training/yolo2coco.py --data datasets/my_sop/data.yaml --split train \
         --out datasets/my_sop/annotations/train.json
 
-    python yolo2coco.py --data datasets/my_sop/data.yaml --split val \
+    python legacy/training/yolo2coco.py --data datasets/my_sop/data.yaml --split val \
         --out datasets/my_sop/annotations/val.json
 """
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import cv2
 import yaml
 
-COCO80 = [
-    "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat", "traffic light",
-    "fire hydrant", "stop sign", "parking meter", "bench", "bird", "cat", "dog", "horse", "sheep", "cow",
-    "elephant", "bear", "zebra", "giraffe", "backpack", "umbrella", "handbag", "tie", "suitcase", "frisbee",
-    "skis", "snowboard", "sports ball", "kite", "baseball bat", "baseball glove", "skateboard", "surfboard",
-    "tennis racket", "bottle", "wine glass", "cup", "fork", "knife", "spoon", "bowl", "banana", "apple",
-    "sandwich", "orange", "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch",
-    "potted plant", "bed", "dining table", "toilet", "tv", "laptop", "mouse", "remote", "keyboard",
-    "cell phone", "microwave", "oven", "toaster", "sink", "refrigerator", "book", "clock", "vase",
-    "scissors", "teddy bear", "hair drier", "toothbrush",
-]
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+from class_names import COCO80, parse_names
+
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
-
-
-def parse_names(spec):
-    if spec == "coco80":
-        return COCO80
-    p = Path(spec)
-    if p.exists():
-        data = yaml.safe_load(p.read_text(encoding="utf-8"))
-        names = data["names"]
-        if isinstance(names, dict):
-            return [names[k] for k in sorted(names, key=int)]
-        return list(names)
-    return [x.strip() for x in spec.split(",") if x.strip()]
 
 
 def resolve_from_yaml(data_path, split):

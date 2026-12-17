@@ -1,5 +1,7 @@
 # YOLO + SOP 交付方案：Apache-2.0 路线验证报告
 
+> 历史资料，不是当前部署步骤。现用入口见 [部署说明](../../README.md)。
+
 > 结论：**推理和训练都验证通过**。用 YOLOX（Apache-2.0）替代 Ultralytics YOLO11（AGPL-3.0），
 > 训练 → 导出 ONNX → OpenVINO 推理整条链路可在无 NVIDIA 的机器上跑通，交付客户无 AGPL 源码开放义务。
 
@@ -50,13 +52,13 @@
 
 ```
 YOLO 格式数据
-   │  yolo2coco.py
+   │  legacy/training/yolo2coco.py
    ▼
 COCO json（YOLOX 格式）
-   │  train_yolox_cpu.py（本地 CPU）  或  官方 YOLOX tools/train.py（Linux/云 GPU）
+   │  legacy/training/train_yolox_cpu.py（本地 CPU）  或  官方 YOLOX tools/train.py（Linux/云 GPU）
    ▼
 checkpoint (.pth)
-   │  export_yolox_onnx.py（CPU 即可，不需要 NVIDIA）
+   │  legacy/training/export_yolox_onnx.py（CPU 即可，不需要 NVIDIA）
    ▼
 ONNX（20MB 左右）
    │  OpenVINO（Arc 上自动用 GPU）
@@ -81,7 +83,7 @@ datasets/my_sop/
 转换命令（从 Ultralytics `data.yaml`）：
 
 ```bash
-python yolo2coco.py --data datasets/my_sop/data.yaml --split train \
+python legacy/training/yolo2coco.py --data datasets/my_sop/data.yaml --split train \
     --out datasets/my_sop/annotations/train.json
 ```
 
@@ -94,26 +96,26 @@ uv pip install loguru tqdm thop ninja tabulate psutil tensorboard pycocotools on
 uv pip install --no-deps -e third_party/YOLOX
 
 # 训练（示例：3 类，416，100 epochs）
-python train_yolox_cpu.py --model tiny --classes 3 --size 416 --epochs 100 --batch 8 \
+python legacy/training/train_yolox_cpu.py --model tiny --classes 3 --size 416 --epochs 100 --batch 8 \
     --data-root datasets/my_sop --train-ann train.json \
     --ckpt yolox_tiny.pth --out runs
 ```
 
 - `--ckpt yolox_tiny.pth` 建议加载 COCO 预训练权重（官方 release 下载），小数据集微调收敛快很多；类别数不同时 head 会自动跳过。
-- `train_yolox_cpu.py` 是对官方 trainer 的最小 CPU 适配（官方硬编码 CUDA），适合本地验证和小数据训练。
+- `legacy/training/train_yolox_cpu.py` 是对官方 trainer 的最小 CPU 适配（官方硬编码 CUDA），适合本地验证和小数据训练。
 - 生产训练建议 Linux/云 GPU + 官方 `tools/train.py`，不要依赖这层 patch。
 
 ### 3.3 导出 ONNX（CPU，无 NVIDIA）
 
 ```bash
-python export_yolox_onnx.py -f third_party/YOLOX/exps/default/yolox_tiny.py \
+python legacy/training/export_yolox_onnx.py -f third_party/YOLOX/exps/default/yolox_tiny.py \
     -c runs/yolox_cpu/latest_ckpt.pth -o yolox_tiny_sop.onnx --size 416
 ```
 
 ### 3.4 推理验证
 
 ```bash
-python yolox_bench.py --model yolox_tiny_sop.onnx --size 416 --names person,helmet,vest
+python tools/yolox_bench.py --model yolox_tiny_sop.onnx --size 416 --names person,helmet,vest
 ```
 
 ### 3.5 有 NVIDIA 主机：训练 → 导出 → Intel 推理
@@ -150,12 +152,12 @@ datasets/my_sop/
 └── val2017/*.jpg
 ```
 
-用 `yolo2coco.py` 分别转换 train/val：
+用 `legacy/training/yolo2coco.py` 分别转换 train/val：
 
 ```bash
-python yolo2coco.py --data datasets/my_sop/data.yaml --split train \
+python legacy/training/yolo2coco.py --data datasets/my_sop/data.yaml --split train \
     --out datasets/my_sop/annotations/train.json
-python yolo2coco.py --data datasets/my_sop/data.yaml --split val \
+python legacy/training/yolo2coco.py --data datasets/my_sop/data.yaml --split val \
     --out datasets/my_sop/annotations/val.json
 ```
 
@@ -198,7 +200,7 @@ python tools/train.py -f exps/example/custom/yolox_s_sop.py \
 `AttributeError: module 'torch.onnx' has no attribute '_export'`。用本项目脚本即可（CPU 也能跑）：
 
 ```bash
-python export_yolox_onnx.py -f YOLOX/exps/example/custom/yolox_s_sop.py \
+python legacy/training/export_yolox_onnx.py -f YOLOX/exps/example/custom/yolox_s_sop.py \
     -c YOLOX_outputs/yolox_s_sop/best_ckpt.pth \
     -o yolox_s_sop.onnx --size 640
 ```
@@ -211,7 +213,7 @@ python export_yolox_onnx.py -f YOLOX/exps/example/custom/yolox_s_sop.py \
 把 `yolox_s_sop.onnx` 拷过去：
 
 ```bash
-python yolox_bench.py --model yolox_s_sop.onnx --size 640 --names person,helmet,vest
+python tools/yolox_bench.py --model yolox_s_sop.onnx --size 640 --names person,helmet,vest
 ```
 
 脚本会自动测 OpenVINO CPU 和 GPU，输出 FPS 和检测结果。
@@ -241,9 +243,9 @@ IR 也是跨机器可用的，但对 OpenVINO 版本更敏感；**ONNX 作为交
 
 ## 4. 在 Arc 130T 机器上怎么跑
 
-1. 把整个 `E:\sop` 目录拷到 Arc 机器（至少带上 `yolox_bench.py`、`yolo2coco.py`、`bus.jpg`）。
-2. 双击 `setup_yolox.bat`（建 Python 3.11 环境，只装 OpenVINO + OpenCV，不装 AGPL 的 ultralytics）。
-3. 双击 `run_yolox_bench.bat`，会依次测 CPU 和 GPU。
+1. 把整个 `E:\sop` 目录拷到 Arc 机器（至少带上 `tools/yolox_bench.py`、`legacy/training/yolo2coco.py`、`bus.jpg`）。
+2. 双击 `legacy/setup_yolox.bat`（建 Python 3.11 环境，只装 OpenVINO + OpenCV，不装 AGPL 的 ultralytics）。
+3. 双击 `legacy/benchmarks/run_yolox_bench.bat`，会依次测 CPU 和 GPU。
 4. 把输出（尤其是 `GPU` 行）发我，确认 Arc 的 OpenVINO GPU 是否被识别、FPS 多少。
 
 预期：
@@ -265,17 +267,17 @@ IR 也是跨机器可用的，但对 OpenVINO 版本更敏感；**ONNX 作为交
 
 | 文件 | 用途 |
 |---|---|
-| `yolox_bench.py` | YOLOX OpenVINO 推理基准（CPU/GPU，支持自定义 ONNX） |
-| `yolo2coco.py` | YOLO 格式 → YOLOX COCO json |
-| `train_yolox_cpu.py` | 本地 CPU 训练（可配置模型/类别/尺寸/预训练权重） |
-| `export_yolox_onnx.py` | checkpoint → ONNX（CPU 即可） |
-| `setup_yolox.bat` / `run_yolox_bench.bat` | Arc 机器一键环境 + 基准 |
+| `tools/yolox_bench.py` | YOLOX OpenVINO 推理基准（CPU/GPU，支持自定义 ONNX） |
+| `legacy/training/yolo2coco.py` | YOLO 格式 → YOLOX COCO json |
+| `legacy/training/train_yolox_cpu.py` | 本地 CPU 训练（可配置模型/类别/尺寸/预训练权重） |
+| `legacy/training/export_yolox_onnx.py` | checkpoint → ONNX（CPU 即可） |
+| `legacy/setup_yolox.bat` / `legacy/benchmarks/run_yolox_bench.bat` | Arc 机器一键环境 + 基准 |
 | `third_party/YOLOX/` | 官方 YOLOX 仓库（Apache-2.0） |
-| `yolo_bench.py`、`setup_arc.bat` | 早期 YOLO11 PoC（AGPL），仅内部对比，**不要交付** |
+| `legacy/benchmarks/yolo_bench.py`、`legacy/benchmarks/setup_arc.bat` | 早期 YOLO11 PoC（AGPL），仅内部对比，**不要交付** |
 | `runs/`、`datasets/coco128/` | 测试产物，可删除 |
 
 ## 7. 下一步
 
-1. 在 Arc 机器跑 `setup_yolox.bat` + `run_yolox_bench.bat`，把 GPU 实测数字发我。
+1. 在 Arc 机器跑 `legacy/setup_yolox.bat` + `legacy/benchmarks/run_yolox_bench.bat`，把 GPU 实测数字发我。
 2. 给我 SOP 数据集的类别、图片数量、分辨率，以及是“检测物体”还是“判断步骤合规”，我帮你定 Tiny/S、输入尺寸和训练轮数。
 3. 如果 SOP 需要判断“步骤顺序/动作是否合规”，YOLO 只负责检测，后面还要加一层规则/状态机（例如：检测到 A 后 5 秒内必须出现 B），这部分不涉及许可证问题。

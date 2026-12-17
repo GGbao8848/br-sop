@@ -1,7 +1,7 @@
 """把 YOLOX 训练 checkpoint 导出为 ONNX（CPU 即可，无需 NVIDIA）。
 
 用法:
-    python export_yolox_onnx.py -f third_party/YOLOX/exps/default/yolox_tiny.py \
+    python legacy/training/export_yolox_onnx.py -f third_party/YOLOX/exps/default/yolox_tiny.py \
         -c runs/yolox_tiny_cpu_test/latest_ckpt.pth -o yolox_tiny_trained.onnx --size 416
 """
 import argparse
@@ -11,7 +11,7 @@ from pathlib import Path
 import torch
 from torch import nn
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "third_party" / "YOLOX"))
 
 from yolox.exp import get_exp  # noqa: E402

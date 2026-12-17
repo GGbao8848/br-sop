@@ -1,8 +1,8 @@
 """YOLOX (Apache-2.0) OpenVINO 推理基准 —— 交付客户用的免 AGPL 方案。
 
 用法:
-    python yolox_bench.py                 # 跑 YOLOX-S 640 + YOLOX-Tiny 416
-    python yolox_bench.py --image a.jpg   # 指定图片
+    python tools/yolox_bench.py                 # 跑 YOLOX-S 640 + YOLOX-Tiny 416
+    python tools/yolox_bench.py --image a.jpg   # 指定图片
 
 模型来源: Megvii-BaseDetection/YOLOX 官方 release 0.1.1rc0 (Apache-2.0)
 """
@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 import openvino as ov
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[0]
 BASE = "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/"
 MODELS = {
     "yolox_s": {"file": "yolox_s.onnx", "size": 640, "size_bytes": 35_000_000},
@@ -224,7 +224,7 @@ def main():
         raise SystemExit(f"读不到图片: {args.image}")
 
     if args.model:
-        from yolo2coco import parse_names
+        from class_names import parse_names
 
         models = {
             "custom": {

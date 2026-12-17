@@ -1,5 +1,7 @@
 # 从相机接入到 YOLOX 实时检测：完整流程
 
+> 历史资料，不是当前部署步骤。现用入口见 [部署说明](../../README.md)。
+
 > 日期：2026-12-09  
 > 适用：海康 DS-2CD2686FWDA2-IZS（固件 V5.7.23）+ Intel Arc 130T 推理机  
 > 目标：新相机从零接入，到 RTSP 实时 YOLOX 检测跑通  
@@ -221,7 +223,7 @@ os.environ.setdefault(
 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 ```
 
-3. **独立线程持续 `read()`，只取最新帧**：否则 OpenCV/FFmpeg 内部缓冲会让画面越跑越延迟。参考 `yolox_rtsp.py` 的实现。
+3. **独立线程持续 `read()`，只取最新帧**：否则 OpenCV/FFmpeg 内部缓冲会让画面越跑越延迟。参考 `tools/yolox_rtsp.py` 的实现。
 
 ## 7. 推理环境
 
@@ -250,7 +252,7 @@ Intel(R) Arc(TM) 130T GPU (8GB) (iGPU)
 
 ### 7.2 重新创建环境
 
-Windows 一键脚本：`setup_yolox.bat`。国内网络如果 GitHub 超时，可加镜像：
+Windows 一键脚本：`legacy/setup_yolox.bat`。国内网络如果 GitHub 超时，可加镜像：
 
 ```powershell
 $env:UV_PYTHON_INSTALL_MIRROR = "https://registry.npmmirror.com/-/binary/python-build-standalone"
@@ -272,11 +274,11 @@ uv pip install --python .venv-yolox\Scripts\python.exe openvino numpy opencv-pyt
 
 ## 8. 运行实时检测
 
-代码：`yolox_rtsp.py`（复用 `yolox_bench.py` 的 `preprocess / decode / postprocess`）。
+代码：`tools/yolox_rtsp.py`（复用 `tools/yolox_bench.py` 的 `preprocess / decode / postprocess`）。
 
 ```powershell
 set CAMERA_PASSWORD=<相机密码>
-C:\project\br-sop\.venv-yolox\Scripts\python.exe C:\project\br-sop\yolox_rtsp.py --bench-seconds 10
+C:\project\br-sop\.venv-yolox\Scripts\python.exe C:\project\br-sop\tools\yolox_rtsp.py --bench-seconds 10
 ```
 
 常用参数：
@@ -335,18 +337,18 @@ C:\project\br-sop\.venv-yolox\Scripts\python.exe C:\project\br-sop\yolox_rtsp.py
 COCO 只有通用类别，没有安全帽 / 反光衣 / 工服等。需要时：
 
 1. 按 Ultralytics YOLO 格式标注数据；
-2. `yolo2coco.py` 转 YOLOX COCO json；
-3. `train_yolox_cpu.py` 微调（或 NVIDIA 机器训练）；
-4. `export_yolox_onnx.py` 导出 ONNX；
+2. `legacy/training/yolo2coco.py` 转 YOLOX COCO json；
+3. `legacy/training/train_yolox_cpu.py` 微调（或 NVIDIA 机器训练）；
+4. `legacy/training/export_yolox_onnx.py` 导出 ONNX；
 5. 运行：
 
 ```powershell
-python yolox_rtsp.py --model custom.onnx --size 640 --names data.yaml
+python tools/yolox_rtsp.py --model custom.onnx --size 640 --names data.yaml
 ```
 
 ### 10.3 多路扩展
 
-当前 `yolox_rtsp.py` 是同步单路循环。多路建议：
+当前 `tools/yolox_rtsp.py` 是同步单路循环。多路建议：
 
 - 每路独立解码线程，只保留最新帧；
 - OpenVINO `AsyncInferQueue` 做批处理/流水线；

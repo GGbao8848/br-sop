@@ -7,8 +7,8 @@
 
 用法：
   set CAMERA_PASSWORD=你的密码
-  .venv-yolox\\Scripts\\python.exe yolox_rtsp.py --bench-seconds 10
-  .venv-yolox\\Scripts\\python.exe yolox_rtsp.py --model custom.onnx --size 640 --names data.yaml
+  .venv-yolox\\Scripts\\python.exe tools/yolox_rtsp.py --bench-seconds 10
+  .venv-yolox\\Scripts\\python.exe tools/yolox_rtsp.py --model custom.onnx --size 640 --names data.yaml
 """
 
 import argparse
@@ -19,8 +19,8 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
-ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT))
+ROOT = Path(__file__).resolve().parents[0]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 # 必须在 import cv2 之前设置：OpenCV 的 FFmpeg 后端读取该变量
 os.environ.setdefault(
@@ -101,7 +101,7 @@ def main():
     if args.names == "coco80":
         names = COCO_NAMES
     else:
-        from yolo2coco import parse_names
+        from class_names import parse_names
 
         names = parse_names(args.names)
 

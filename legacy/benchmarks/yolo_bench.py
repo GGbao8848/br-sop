@@ -1,8 +1,8 @@
 """YOLO 可运行性 / 性能快速验证脚本（Windows，CPU / Intel GPU / DirectML）。
 
 用法:
-    python yolo_bench.py                 # 推理基准（自动尝试 CPU、OpenVINO GPU）
-    python yolo_bench.py --train-test    # 额外跑 coco128 1 epoch，估算训练速度
+    python legacy/benchmarks/yolo_bench.py                 # 推理基准（自动尝试 CPU、OpenVINO GPU）
+    python legacy/benchmarks/yolo_bench.py --train-test    # 额外跑 coco128 1 epoch，估算训练速度
 
 说明:
     - 首次运行会下载 yolo11n.pt（约 5.4MB）和 coco128（训练测试用，约 7MB）。
@@ -18,7 +18,7 @@ from pathlib import Path
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 MODEL = "yolo11n.pt"
 IMGSZ = 640
 WARMUP = 5

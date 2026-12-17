@@ -1,5 +1,7 @@
 # BR-SOP 推理机首次接入与远程部署
 
+> 历史资料，不是当前部署步骤。现用入口见 [部署说明](../../README.md)。
+
 2026-12-16 · Windows 11 IoT 企业版 · Intel Core Ultra 5 225H / Intel Arc 130T
 
 ## 现场与分工

@@ -9,7 +9,7 @@ import numpy as np
 import openvino as ov
 
 ROOT=Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(ROOT))
+sys.path.insert(0,str(Path(__file__).resolve().parent))
 from yolox_rtsp import detect
 CAL=ROOT/"datasets"/"sop_1214"/"calibration"
 PROFILE=CAL/"field_private.json"

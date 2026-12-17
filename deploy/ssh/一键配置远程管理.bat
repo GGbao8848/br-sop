@@ -1,7 +1,7 @@
 @echo off
 setlocal
 chcp 65001 >nul
-set "BR_SETUP=%~dp0deploy\ssh\install.ps1"
+set "BR_SETUP=%~dp0install.ps1"
 set "BR_CLIENT="
 echo BR-SOP  /  SSH 远程管理配置
 echo 请在推理机上以管理员身份运行。此操作授权指定笔记本使用管理员组公钥。

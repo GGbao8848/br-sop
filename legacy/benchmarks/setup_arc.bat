@@ -1,6 +1,6 @@
 @echo off
 setlocal
-cd /d "%~dp0"
+cd /d "%~dp0..\.." || exit /b 1
 echo ============================================================
 echo  YOLO on Intel Arc 130T - environment setup
 echo  Python 3.11 + PyTorch XPU (training) + OpenVINO (inference)
@@ -33,7 +33,7 @@ echo [4/4] Checking Intel GPU availability ...
 .venv\Scripts\python.exe -c "import torch; print('torch', torch.__version__); print('xpu_available =', torch.xpu.is_available()); print('device =', torch.xpu.get_device_name(0) if torch.xpu.is_available() else 'N/A')"
 
 echo.
-echo Setup finished. Now run:  run_bench.bat
+echo Setup finished. Now run:  legacy\benchmarks\run_bench.bat
 pause
 exit /b 0
 

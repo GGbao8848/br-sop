@@ -1,6 +1,6 @@
 @echo off
 setlocal
-cd /d "%~dp0"
+cd /d "%~dp0.." || exit /b 1
 echo ============================================================
 echo  YOLOX (Apache-2.0) inference environment - no NVIDIA needed
 echo ============================================================
@@ -26,8 +26,8 @@ echo [3/3] Checking devices ...
 .venv-yolox\Scripts\python.exe -c "import openvino as ov; c=ov.Core(); print('OpenVINO', ov.__version__); print('devices:', c.available_devices); print('GPU:', c.get_property('GPU','FULL_DEVICE_NAME') if 'GPU' in c.available_devices else 'N/A')"
 
 echo.
-echo Done. Run:  run_yolox_bench.bat  (benchmark)
-echo             run_web.bat         (realtime web UI)
+echo Done. Run:  legacy\benchmarks\run_yolox_bench.bat  (benchmark)
+echo             legacy\web\run_web.bat         (realtime web UI)
 pause
 exit /b 0
 
