@@ -1,10 +1,12 @@
 """Station UI regressions without opening a camera or desktop display."""
+from pathlib import Path
 import queue
 import threading
 import unittest
 from unittest.mock import Mock, patch
 
 import numpy as np
+from types import SimpleNamespace
 
 import field_station as station
 from field_events import Piece
@@ -152,7 +154,31 @@ class StationPlanTests(unittest.TestCase):
         self.app.live.piece=self.piece
         self.expect(self.markers(),"P01")
 
-    def test_static_plan_survives_stop_toggle_and_next_shift_without_stale_markers(self):
+    def test_reopening_point_plan_fits_entire_image_at_current_size(self):
+        plan=self.app.plan
+        self.expect(self.markers(),"P01")
+        self.app.show_side.get.return_value=True
+        self.app.switch_left()
+        self.assertFalse(plan.visible)
+        self.assertIsNone(plan.size)
+        # Resize while the other view is up; do not keep the old bounds.
+        for width,height in [(250,610),(880,155)]:
+            self.app.show_side.get.return_value=True
+            self.app.switch_left()
+            plan.dimensions=(width,height)
+            self.app.show_side.get.return_value=False
+            self.app.switch_left()
+            self.assertEqual(plan.size,(width,height))
+            self.assertLessEqual(plan.w,width-48)
+            self.assertLessEqual(plan.h,height-48)
+            self.assertLessEqual(abs(plan.w/plan.h-1.5),1/plan.h)
+            self.assertEqual(plan.create_image.call_args.args,(width/2,height/2))
+            centered=plan.centers()["P01"][station.CURRENT_BLUE]
+            x0,y0,x1,y1=centered.args
+            self.assertTrue(0<=x0<x1<width and 0<=y0<y1<height)
+            self.assertEqual(plan.expected,"P01")
+
+    def test_stop_both_panes_idle_and_real_start_restores_plan_without_prior_marks(self):
         app=self.app
         self.action("P01")
         self.expect(self.markers(),"P02",("P01",))
@@ -165,23 +191,57 @@ class StationPlanTests(unittest.TestCase):
         for panel in app.images.values():
             panel.configure.assert_called_once_with(image="",text="等待开始")
         self.assertEqual(app.plan.requested,(frozenset(),None))
-        app.plan.create_oval.reset_mock()
         app.show_side.get.return_value=False
         app.switch_left()
-        self.assertTrue(app.plan.visible)
-        self.expect(app.plan.centers(),None)
+        self.assertFalse(app.plan.visible)  # unchecked switch does not reopen the plan while archiving
+        self.assertIsNone(app.plan.size)
         app.mode="就绪"
+        app.switch_left()
         app.show_points()
+        self.assertFalse(app.plan.visible)  # both preview widgets still say 等待开始
+
+        # Exercise the real Start handler with I/O fakes, not network or recorders.
+        app.replay=None
+        app.accept=False
+        app.inputs={k:Mock() for k in ("side","top","channel","user","pwd")}
+        for k,control in app.inputs.items():control.get.return_value=k
+        app.remember=Mock()
+        app.remember.get.return_value=False
+        app.models={}
+        app.ui=queue.Queue()
+        app.msg=Mock()
+        def fresh(session):
+            app.live.checked=set()
+            app.live.piece=None
+        app.live.start.side_effect=fresh
+        with (
+            patch.object(station.shutil,"disk_usage",return_value=SimpleNamespace(free=3*1024**3)),
+            patch.object(station,"endpoint",return_value="camera fixture"),
+            patch.object(station,"folder",return_value=Path("shift-fixture")),
+            patch.multiple(station,Camera=Mock(),Recorder=Mock(),Session=Mock()),
+        ):
+            app.start()
+        self.assertEqual(app.mode,"生产中")
+        self.assertTrue(app.plan.visible)
+        self.assertEqual(app.plan.size,app.plan.dimensions)
         self.assertEqual(app.plan.requested,(frozenset(),None))
-        # First ticks after Start: no active piece yet, then genuine new load.
-        app.mode="生产中"
-        app.live.checked=set()
-        app.live.piece=None
-        app.show_points()
-        self.assertEqual(app.plan.requested,(frozenset(),None))
+        app.plan.create_oval.reset_mock()
         app.live.piece=self.piece
         self.expect(self.markers(),"P01")
-        app.plan.create_image.assert_called_once()  # still retained, not tied to camera
+
+    def test_demo_window_title_drops_disclaimer_but_keeps_detection_mode(self):
+        for demo,label in [(True,"演示"),(False,"生产检测")]:
+            root=Mock()
+            with (
+                patch.multiple(station.App,setup=Mock(),busy=Mock(),thread=Mock(),tick=Mock()),
+                patch.multiple(station.tk,StringVar=Mock(),BooleanVar=Mock()),
+                patch.object(station.live_sop,"DEMO",demo),
+                patch.object(station,"HOME",Mock()),
+                patch.object(station,"Live",Mock()),
+                patch.object(station.field_secret,"load",return_value=("","")),
+            ):
+                station.App(root)
+            root.title.assert_called_once_with(f"BR-SOP   /   {label} · 双路留证")
 
 if __name__=="__main__":
     unittest.main()

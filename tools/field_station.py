@@ -55,6 +55,14 @@ class StudPlan(tk.Canvas):
         except (OSError,ValueError,TypeError,cv.error):
             return
 
+    def conceal(self):
+        self.place_forget()
+        # The visible canvas may have resized while off screen. Do not let
+        # Tk expose the last layout for one frame when this view is mapped.
+        self.delete("all")
+        self.size=None
+        self.photo=None
+
     def draw(self,good,expected=None):
         self.requested=(frozenset(good),expected)
         self.repaint()
@@ -68,7 +76,9 @@ class StudPlan(tk.Canvas):
         if self.size!=(width,height):
             self.size=(width,height)
             h,w=self.source.shape[:2]
-            scale=min(width/w,(height-12)/h)
+            # Fit the whole reference with room for the outer ring at every edge.
+            pad=24
+            scale=min((width-pad*2)/w,(height-pad*2)/h)
             self.w,self.h=round(w*scale),round(h*scale)
             resized=cv.resize(self.source,(self.w,self.h),interpolation=cv.INTER_AREA)
             self.photo=tk.PhotoImage(data=cv.imencode(".ppm",resized)[1].tobytes(),format="PPM")
@@ -88,7 +98,7 @@ class StudPlan(tk.Canvas):
             if code=="P09":dx,dy=2.6,.8
             if code=="P06":dx,dy=2.6,-.6
             if code=="P07":dx,dy=-2.5,1
-            a=x+s*dx
+            a=max(1.35*s,min(width-1.35*s,x+s*dx))
             b=max(s,min(height-s,y+s*dy))
             self.create_line(x,y,a,b,fill=dark,width=4,tags="marker")
             self.create_line(x,y,a,b,fill=bg,width=2,tags="marker")
@@ -616,13 +626,13 @@ class App:
         tk.Label(footer,textvariable=self.msg,fg="#153c52",bg="#eef2f5",anchor="w",pady=6).pack(fill="x")
 
     def switch_left(self):
-        if self.show_side.get():
-            self.plan.place_forget()
-            self.updated.pop("side",None)
-            self.left_heading.config(text="侧视")
+        show_side=self.show_side.get()
+        self.left_heading.config(text="侧视" if show_side else "螺柱点位图   ·   与俯视同向")
+        if show_side or self.mode not in ("生产中","回放中"):
+            self.plan.conceal()
+            if show_side:self.updated.pop("side",None)
         else:
             self.plan.place(x=0,y=0,relwidth=1,relheight=1)
-            self.left_heading.config(text="螺柱点位图   ·   与俯视同向")
             self.plan.repaint()
 
     def toggle_settings(self):
@@ -749,6 +759,8 @@ class App:
                 c.live=self.live
                 if not self.replay:c.writer=Recorder(self.out,self.start_time,v)
             self.busy("回放中" if self.replay else "生产中")
+            self.plan.draw(())
+            self.switch_left()
             if self.replay:self.thread(self.play)
             else:
                 for cam in self.cams.values():cam.start()
@@ -801,6 +813,7 @@ class App:
         self.finishing=self.live.stop(incomplete,reason)
         self.busy("归档中")
         self.plan.draw(())
+        self.switch_left()
 
     def open(self):
         if self.last_report:webbrowser.open(self.last_report.as_uri())
