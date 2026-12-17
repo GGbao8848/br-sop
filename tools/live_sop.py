@@ -13,16 +13,19 @@ DEMO=False
 
 def reset_side_reference(loc, image):
     """Only seed tracking from this round's stable load, never a prior piece."""
-    loc.prior=loc.keyframe=None
-    if not DEMO or image is None:return
+    loc.prior=loc.keyframe=loc.round_anchor=None
+    if image is None or not hasattr(loc,"wide_fit"):return
     gray=cv.cvtColor(image,cv.COLOR_BGR2GRAY)
     result=loc.wide_fit(gray)
-    if result is None or loc.keyframe is not None:return
-    if loc.local_support>=12 and result[1]>=30:
+    if result is None:return
+    # wide_fit has already validated inlier count, coverage and reprojection.
+    # At load we also have independent two-view stability over several frames.
+    if loc.keyframe is None and loc.local_support>=10:
         mask=cv.warpPerspective(loc.mask,loc.prior,(1920,1080),flags=cv.INTER_NEAREST)
         pts=cv.goodFeaturesToTrack(gray,500,.01,10,mask=mask)
         if pts is not None and len(pts)>=60:
             loc.keyframe=(gray,pts,loc.prior.copy())
+    loc.round_anchor=loc.keyframe
 
 def align(side,top,at):
     match=_align(side,top,at,10)
@@ -466,6 +469,9 @@ class Live:
                         if self.models is None:self.models={v:Model(v) for v in VIEWS}
                         loc=self.models["side"].loc
                         reset_side_reference(loc,args[-1].get("side"))
+                        # Immutable frame, features and transform only. Preview
+                        # and event workers never share a mutable locator.
+                        piece.side_anchor=loc.keyframe
             except Exception as exc:
                 if kind=="event":self.slots.release()
                 self.problem("判定异常，请复核 · "+type(exc).__name__)

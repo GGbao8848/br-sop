@@ -15,7 +15,7 @@ class PreviewTests(unittest.TestCase):
         self.stop=threading.Event()
         self.cam=station.Camera("side","offline",self.stop,queue.Queue(),Mock())
         self.cam.shape=(1920,1080)
-        self.cam.live=SimpleNamespace(origin=0,checked=set(),observe=Mock(),
+        self.cam.live=SimpleNamespace(origin=0,number=0,piece=None,checked=set(),observe=Mock(),
                                       change=SimpleNamespace(waiting=False,hold=False))
         self.frame=np.zeros((1080,1920,3),np.uint8)
 
@@ -64,3 +64,41 @@ class PreviewTests(unittest.TestCase):
         live.change.pose.return_value=None
         station.Live.observe(live,"side",1.,self.frame,None,None,True)
         self.assertEqual(live.hint,"new")
+
+    def test_partial_overlay_is_not_a_pose_and_expires(self):
+        cam=self.cam
+        cam.live.checked={"P01"}
+        cam.latest=self.frame,1.1
+        cam.pose_result=(1.,None,0)
+        cam.preview_hint=(1.,np.array([[[100.,100.]],[[100.,150.]]]))
+        with patch.object(station,"LABELS",["P01"]),patch.object(station,"COUNT",1):
+            img,info,_=cam.latest_preview()
+            self.assertIn("仅供参考",info)
+            self.assertTrue(img.any())
+            self.assertTrue(np.array_equal(img[:,:,1],img[:,:,2]))
+            self.assertIsNone(cam.pose_result[1])
+            cam.live.change.hold=True
+            self.assertFalse(cam.latest_preview()[0].any())
+            cam.live.change.hold=False
+            cam.live.origin=1.05
+            self.assertFalse(cam.latest_preview()[0].any())
+            cam.live.origin=0.
+            cam.latest=self.frame,3.2
+            self.assertFalse(cam.latest_preview()[0].any())
+        cam.live.observe.assert_not_called()
+
+    def test_current_frame_support_required(self):
+        import field_vision as geom
+        loc=geom.SideLocator.__new__(geom.SideLocator)
+        pts=np.float32([[x,y] for y in (80,170,260) for x in (80,160,240,320)])
+        loc.shafts=np.stack([pts,pts])
+        start=np.random.default_rng(29).integers(0,255,(360,400),dtype=np.uint8)
+        img=start.copy()
+        img[220:]=0
+        eye=np.eye(3)
+        with patch.object(geom,"COUNT",11):
+            self.assertTrue(loc.verify_visible_part(start,img,eye,eye))
+            self.assertFalse(loc.verify_visible_part(start,np.zeros_like(img),eye,eye))
+            moved=eye.copy()
+            moved[0,2]=25
+            self.assertFalse(loc.verify_visible_part(start,img,eye,moved))

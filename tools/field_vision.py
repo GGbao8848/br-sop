@@ -143,6 +143,8 @@ class SideLocator:
         self.method=""
         self.prior=None
         self.keyframe=None
+        self.round_anchor=None
+        self.preview_only=None
         self.corners=cv.goodFeaturesToTrack(ref,600,.008,9,mask=self.mask)
 
     @staticmethod
@@ -205,6 +207,31 @@ class SideLocator:
             if points is not None:self.keyframe=(image.copy(),points,H.copy())
         return xy,int(mask.sum()),float(err)
 
+    def verify_visible_part(self,start,image,H,update):
+        """Verify the current fit on visible stud neighborhoods in this round."""
+        anchors=project(self.shafts.mean(axis=0),H)
+        shift=np.linalg.norm(project(anchors,update)-anchors,axis=1)
+        if not np.isfinite(shift).all() or shift.max()>12:return False
+        aligned=cv.warpPerspective(image,update,(start.shape[1],start.shape[0]),
+                                   flags=cv.WARP_INVERSE_MAP|cv.INTER_LINEAR)
+        support=[]
+        for idx,(x,y) in enumerate(np.rint(anchors).astype(int)):
+            if not (21<=x<start.shape[1]-21 and 21<=y<start.shape[0]-21):continue
+            tpl=start[y-16:y+17,x-16:x+17]
+            if tpl.std()<8:continue
+            roi=aligned[y-21:y+22,x-21:x+22]
+            _,score,_,pos=cv.minMaxLoc(cv.matchTemplate(roi,tpl,cv.TM_CCOEFF_NORMED))
+            if score>.77 and np.linalg.norm(np.subtract(pos,5))<=3:support.append(idx)
+        if len(support)<6:return False
+        if not np.all(np.ptp(anchors[support],axis=0)>.38*np.ptp(anchors,axis=0)):return False
+        targets=sum(i<COUNT for i in support)
+        if len(support)>=8 and targets>=3:return True
+        if targets>=2:
+            # Geometrically tracked in this image, but insufficient independent
+            # support for a decision. This value must never leave the renderer.
+            self.preview_only=project(self.shafts,update@H).reshape(self.shafts.shape)
+        return False
+
     def from_keyframe(self,image):
         start,p,H=self.keyframe
         q,ok,err=cv.calcOpticalFlowPyrLK(start,image,p,None,winSize=(21,21),maxLevel=2)
@@ -217,7 +244,12 @@ class SideLocator:
         fit=update@H
         if not self.valid_geometry(fit) or cv.contourArea(cv.convexHull(a[use]))<95000:return None
         err=np.median(np.linalg.norm(project(a[use],update)-b[use],axis=1))
-        if err>1 or not self.verify_patches(image,fit):return None
+        if err>1:return None
+        if not self.verify_patches(image,fit):
+            # Require a broadly supported *new* transform, never return H alone.
+            if (self.keyframe is not getattr(self,"round_anchor",None) or
+                    sel.sum()<100 or sel.mean()<.80 or self.local_support<4 or
+                    not self.verify_visible_part(start,image,H,update)):return None
         self.prior=fit
         return project(self.shafts,fit).reshape(self.shafts.shape),int(sel.sum()),float(err)
 
@@ -242,6 +274,7 @@ class SideLocator:
         return project(self.shafts,fit).reshape(self.shafts.shape),int(use.sum()),float(err)
 
     def locate(self,frame):
+        self.preview_only=None
         self.local_support=0
         self.method=""
         if frame is None or frame.shape[:2]!=(1080,1920):return None

@@ -166,6 +166,7 @@ class Camera:
         self.clock_base=None
         self.preview=None
         self.pose_result=None
+        self.preview_hint=None
         self.tool_result=None
         self.stream_start=0
         self.update=0
@@ -205,6 +206,7 @@ class Camera:
                 self.preview=self.latest=None
                 self.stream_start=time.monotonic()
                 self.tool_result=self.pose_result=None
+                self.preview_hint=None
                 self.clock_base=None
                 self.delay=0
                 self.update=0
@@ -294,6 +296,8 @@ class Camera:
     def track_pose(self):
         # One owner for the mutable locator. No queue of old images.
         stamp=0
+        round_id=None
+        seeded=False
         try:
             while not self.stop.wait(.04):
                 latest=self.latest
@@ -302,12 +306,33 @@ class Camera:
                 if at<=stamp:continue
                 previous=self.pose_result
                 change=self.live.change
+                piece=self.live.piece
+                current=(self.live.origin,self.live.number)
+                if self.view=="side":
+                    loc=self.model.loc
+                    if current!=round_id:
+                        loc.prior=loc.keyframe=loc.round_anchor=None
+                        self.preview_hint=None
+                        round_id=current
+                        seeded=False
+                        previous=None
+                    anchor=getattr(piece,"side_anchor",None)
+                    if anchor is not None and not seeded and not change.hold:
+                        loc.keyframe=loc.round_anchor=anchor
+                        seeded=True
+                        previous=None
                 interval=.45 if change.waiting or change.hold else (
                     2.5 if previous is not None and previous[1] is not None else .8)
+                if self.view=="side" and seeded:interval=.45
                 if previous is not None and at-stamp<interval:continue
                 stamp=at
                 xy,n=register(self.model.loc,self.view,img)
                 if self.stop.is_set() or at<self.stream_start:continue
+                if current!=(self.live.origin,self.live.number):continue
+                hint=None
+                if self.view=="side" and xy is None and piece is not None and not change.hold:
+                    hint=getattr(self.model.loc,"preview_only",None)
+                self.preview_hint=(at,hint) if hint is not None else None
                 self.pose_result=(at,xy,n)
                 self.live.observe(self.view,at,img,None,xy,True)
         except Exception:
@@ -324,7 +349,11 @@ class Camera:
         origin=max(self.stream_start,self.live.origin)
         boxes,red=tool[1:] if tool and origin<=tool[0]<=at and at-tool[0]<=.20 else (None,None)
         xy,n=pose[1:] if pose and origin<=pose[0]<=at and at-pose[0]<=3.0 else (None,0)
-        self.render(img,at,boxes,red,xy,n,visible)
+        hint=self.preview_hint
+        tentative=bool(xy is None and hint and pose and hint[0]==pose[0]
+                       and origin<=hint[0]<=at and at-hint[0]<=2.
+                       and not self.live.change.waiting and not self.live.change.hold)
+        self.render(img,at,boxes,red,hint[1] if tentative else xy,n,visible,tentative)
         return self.preview
 
     def annotate(self,img,at):
@@ -341,17 +370,19 @@ class Camera:
         self.live.observe(self.view,at,img,boxes,registered,fresh)
         self.render(img,at,boxes,red,registered,n)
 
-    def render(self,img,at,boxes,red,registered,n,visible=True):
+    def render(self,img,at,boxes,red,registered,n,visible=True,tentative=False):
         vis=cv.resize(img,(960,540)) if visible else None
         info="配准未通过 · 检查方向和机位"
         if registered is not None:
             info=f"已配准 · {n} 内点"
+        if tentative:info="局部遮挡 · 灰点仅供参考"
         if visible and registered is not None:
             pts=registered[0] if self.view=="side" else registered
             for k,pt in enumerate(pts):
                 x,y=np.rint(pt*.5).astype(int)
                 color=(70,216,255) if k<COUNT else (150,138,133)
                 if k<COUNT and self.live and LABELS[k] in self.live.checked:color=(105,240,73)
+                if tentative:color=(185,185,185)
                 if self.view=="side":
                     base=tuple(np.rint(registered[1,k]*.5).astype(int))
                     cv.line(vis,(x,y),base,color,1,cv.LINE_AA)
