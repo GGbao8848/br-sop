@@ -317,7 +317,9 @@ class Live:
                         self.tasks.put(("open",self.piece,stamp,self.change.images.copy()))
                     else:self.note="双路恢复，延续本轮"
                     self.change.reset_proof()
-            if v=="side" and self.piece:
+            # Registration runs independently. A pose-only update must not
+            # overwrite a newer detector hint with an older frame.
+            if v=="side" and boxes is not None and self.piece:
                 self.hint=(at,boxes[0]*1.5) if len(boxes) else None
 
     def fault(self,v,at,text):

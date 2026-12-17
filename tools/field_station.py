@@ -165,15 +165,20 @@ class Camera:
         self.delay=0
         self.clock_base=None
         self.preview=None
+        self.pose_result=None
+        self.tool_result=None
+        self.stream_start=0
         self.update=0
         self.registered=None
         self.inliers=0
         self.worker=threading.Thread(target=self.capture,args=(source,),daemon=True)
         self.annotator=threading.Thread(target=self.paint,daemon=True)
+        self.tracker=threading.Thread(target=self.track_pose,daemon=True)
 
     def start(self):
         self.worker.start()
         self.annotator.start()
+        self.tracker.start()
 
     def finish(self):
         with self.lock:
@@ -198,6 +203,8 @@ class Camera:
                 self.live.fault(self.view,time.monotonic(),TITLES[self.view]+"中断，需复核")
                 self.last=0
                 self.preview=self.latest=None
+                self.stream_start=time.monotonic()
+                self.tool_result=self.pose_result=None
                 self.clock_base=None
                 self.delay=0
                 self.update=0
@@ -270,17 +277,58 @@ class Camera:
         stamp=0
         try:
             while not self.stop.wait(.12 if self.delay>.65 else .065):
-                if self.latest is None:continue
-                img,at=self.latest
+                latest=self.latest
+                if latest is None:continue
+                img,at=latest
                 if at==stamp:continue
                 stamp=at
-                self.annotate(img,at)
+                boxes,red,_=self.model.predict(img)
+                if self.stop.is_set() or at<self.stream_start:continue
+                self.tool_result=(at,boxes,red)
+                self.live.observe(self.view,at,img,boxes,None,False)
         except Exception:
             if not self.stop.is_set():
                 self.ui.put(("error",TITLES[self.view]+"预览推理异常，请检查标定文件"))
                 self.stop.set()
 
+    def track_pose(self):
+        # One owner for the mutable locator. No queue of old images.
+        stamp=0
+        try:
+            while not self.stop.wait(.04):
+                latest=self.latest
+                if latest is None:continue
+                img,at=latest
+                if at<=stamp:continue
+                previous=self.pose_result
+                change=self.live.change
+                interval=.45 if change.waiting or change.hold else (
+                    2.5 if previous is not None and previous[1] is not None else .8)
+                if previous is not None and at-stamp<interval:continue
+                stamp=at
+                xy,n=register(self.model.loc,self.view,img)
+                if self.stop.is_set() or at<self.stream_start:continue
+                self.pose_result=(at,xy,n)
+                self.live.observe(self.view,at,img,None,xy,True)
+        except Exception:
+            if not self.stop.is_set():
+                self.ui.put(("error",TITLES[self.view]+"配准异常，请检查标定文件"))
+                self.stop.set()
+
+    def latest_preview(self,previous=None,visible=True):
+        latest=self.latest
+        if latest is None:return None
+        img,at=latest
+        if at==previous:return self.preview
+        tool,pose=self.tool_result,self.pose_result
+        origin=max(self.stream_start,self.live.origin)
+        boxes,red=tool[1:] if tool and origin<=tool[0]<=at and at-tool[0]<=.20 else (None,None)
+        xy,n=pose[1:] if pose and origin<=pose[0]<=at and at-pose[0]<=3.0 else (None,0)
+        self.render(img,at,boxes,red,xy,n,visible)
+        return self.preview
+
     def annotate(self,img,at):
+        # Offline replay stays deterministic and uses the original frame.
         boxes,red,_=self.model.predict(img)
         fresh=at>=self.update
         if fresh:
@@ -291,10 +339,14 @@ class Camera:
         registered,n=self.registered,self.inliers
         if self.stop.is_set():return
         self.live.observe(self.view,at,img,boxes,registered,fresh)
-        vis=cv.resize(img,(960,540))
+        self.render(img,at,boxes,red,registered,n)
+
+    def render(self,img,at,boxes,red,registered,n,visible=True):
+        vis=cv.resize(img,(960,540)) if visible else None
         info="配准未通过 · 检查方向和机位"
         if registered is not None:
             info=f"已配准 · {n} 内点"
+        if visible and registered is not None:
             pts=registered[0] if self.view=="side" else registered
             for k,pt in enumerate(pts):
                 x,y=np.rint(pt*.5).astype(int)
@@ -307,10 +359,12 @@ class Camera:
                 if k<COUNT:
                     for col,w in [((0,0,0),3),(color,1)]:
                         cv.putText(vis,LABELS[k],(x+5,y-5),cv.FONT_HERSHEY_SIMPLEX,.48,col,w,cv.LINE_AA)
-        for x,y,u,v in np.rint(boxes*.75).astype(int):
-            cv.rectangle(vis,(x,y),(u,v),(255,214,40),2)
-        if self.view=="side":info+="   ·   "+("发现红光，待判定" if red>=3 else "当前帧未见红光")
-        self.preview=(vis,f"{self.shape[0]} × {self.shape[1]}  ·  工具框 {len(boxes)}  ·  "+info,at)
+        if visible and boxes is not None:
+            for x,y,u,v in np.rint(boxes*.75).astype(int):
+                cv.rectangle(vis,(x,y),(u,v),(255,214,40),2)
+        if self.view=="side" and red is not None:info+="   ·   "+("发现红光，待判定" if red>=3 else "最近检测未见红光")
+        count="检测更新中" if boxes is None else f"工具框 {len(boxes)}"
+        self.preview=(vis,f"{self.shape[0]} × {self.shape[1]}  ·  {count}  ·  "+info,at)
 
 
 def history():
@@ -677,7 +731,8 @@ class App:
                 self.status[v].set("等待画面或信号中断")
                 self.images[v].configure(image="",text="无实时画面")
                 continue
-            view=cam.preview
+            visible=v!="side" or self.show_side.get()
+            view=cam.preview if self.replay else cam.latest_preview(self.updated.get(v),visible)
             if not view:continue
             online+=1
             img,info,at=view
@@ -714,7 +769,7 @@ class App:
                 self.msg.set(status+"　｜　"+self.live.note)
             else:self.msg.set("请放置工件，双路稳定配准后自动开始。")
         else:self.clock.set(self.mode)
-        self.root.after(45,self.tick)
+        self.root.after(32,self.tick)
 
     def quit(self):
         if self.mode in ("生产中","回放中") and not messagebox.askyesno("退出","确认停止当前任务并退出？"):return
