@@ -205,8 +205,8 @@ def judge(models,frames,event,extra,context=(),center=0.):
     return ""
 
 
-def evidence(start, center, buf, motion):
-    dt,cc=align(motion["side"],motion["top"],center) or (None,None)
+def evidence(start, center, buf, motion, timing=None):
+    dt,cc=timing if timing is not None else align(motion["side"],motion["top"],center) or (None,None)
     targets={"side":center,"top":center+(dt or 0.)}
     rows={v:nearest(buf[v],targets[v]) for v in VIEWS}
     images={v:row[2] if row else None for v,row in rows.items()}
@@ -237,6 +237,9 @@ def evaluate_event(models,event,targets,buf,strong):
 
 
 class Live:
+    change_type=Changeover
+    lamp_only=False
+
     def __init__(self):
         self.lock=threading.Lock()
         self.inputs=queue.Queue(maxsize=20)
@@ -254,7 +257,7 @@ class Live:
         self.wait_issues=set()
         self.warning=""
         self.gap_count=0
-        self.change=Changeover()
+        self.change=self.change_type()
         self.clear(time.monotonic())
         threading.Thread(target=self.ingest,daemon=True).start()
         threading.Thread(target=self.archive_worker,daemon=True).start()
@@ -278,7 +281,7 @@ class Live:
         with self.lock:
             if self.session:raise RuntimeError("已有任务正在运行")
             self.clear(session.start)
-            self.change=Changeover()
+            self.change=self.change_type()
             self.warning=""
             self.session=session
             self.piece=None
@@ -288,7 +291,7 @@ class Live:
             self.offsets={}
             self.wait_gaps=[]
             self.wait_issues=set()
-            self.note="等待工件放稳，双路配准后自动开轮"
+            self.note="等待工件放稳，俯视定位后自动开轮" if self.lamp_only else "等待工件放稳，双路配准后自动开轮"
 
     def finish_piece(self,reason,at,images=None):
         if self.session and self.piece:
@@ -370,8 +373,9 @@ class Live:
 
     def feed(self,v,img,arrival,pts,index):
         if not self.session:return
-        small=cv.cvtColor(cv.resize(img,(224,126)),cv.COLOR_BGR2GRAY)
-        small=small[3:100,48:146] if v=="side" else small[15:105,4:217]
+        if not self.lamp_only:
+            small=cv.cvtColor(cv.resize(img,(224,126)),cv.COLOR_BGR2GRAY)
+            small=small[3:100,48:146] if v=="side" else small[15:105,4:217]
         with self.lock:
             if not self.session or arrival<self.origin:return
             self.last_at=max(self.last_at,arrival)
@@ -395,6 +399,12 @@ class Live:
                         self.offsets.pop(v,None)
                         at=arrival
             self.last_packet[v]=(arrival,pts,at)
+            if self.lamp_only and not self.streams_ready(arrival):
+                self.change.reset_proof()
+                self.hits.clear()
+                self.pending.clear()
+                return
+            if self.lamp_only and v=="side":self.change.images[v]=img
             if self.change.table(v,at,img)=="removed":
                 self.finish_piece("离台归档",arrival,self.change.images.copy())
                 self.piece=None
@@ -405,6 +415,9 @@ class Live:
             if not self.piece:return
             buf=self.buffers[v]
             buf.append((at,pts,img,arrival,index))
+            if self.lamp_only:
+                if v=="side":self.read_lamp(img,at,arrival)
+                return
             prev=self.previous[v]
             if prev:self.motion[v].append((at,float(np.minimum(cv.absdiff(small,prev[0]),65).mean())))
             prev.append(small)
@@ -465,7 +478,9 @@ class Live:
                     self.process(piece,*args)
                 else:
                     self.archives.put(job)
-                    if kind=="open":
+                    if kind=="open" and self.lamp_only and self.models is None:
+                        self.models={"top":Model("top")}
+                    if kind=="open" and not self.lamp_only:
                         if self.models is None:self.models={v:Model(v) for v in VIEWS}
                         loc=self.models["side"].loc
                         reset_side_reference(loc,args[-1].get("side"))
@@ -515,11 +530,15 @@ class Live:
                 job=args=None
                 self.archives.task_done()
 
-    def process(self,piece,at,strong,suspended,buf,motion):
+    def evaluate(self,piece,at,strong,suspended,buf,motion):
         event,images,pairs,targets=evidence(piece.session.start,at,buf,motion)
-        event["time"]=piece.session.stamp(at)
         if suspended:event["reason"]="信号恢复后未完成稳定配准，待复核"
         else:evaluate_event(self.models,event,targets,buf,strong)
+        return event,images,pairs
+
+    def process(self,piece,at,strong,suspended,buf,motion):
+        event,images,pairs=self.evaluate(piece,at,strong,suspended,buf,motion)
+        event["time"]=piece.session.stamp(at)
         key=event["geometry"]
         if event["state"]=="hit" and key in piece.decided:event["state"]="repeat"
         good=piece.decided.copy()
@@ -534,7 +553,7 @@ class Live:
                 self.checked=good.copy()
                 self.pulse_until=0
                 self.note=("待复核 · "+event["reason"] if event["state"]=="unknown" else
-                           event["reason"] or key+(" 已确认过，不重复计数" if event["state"]=="repeat" else " 双路确认"))
+                           event["reason"] or key+(" 已确认过，不重复计数" if event["state"]=="repeat" else " 红灯与俯视确认" if self.lamp_only else " 双路确认"))
                 self.feedback.put((piece,event["state"]))
         self.archives.put(("event",piece,event,images,pairs))
 

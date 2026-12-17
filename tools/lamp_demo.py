@@ -1,0 +1,164 @@
+"""Demo only. Side is a pulse sensor. Only top frames determine the part and stud."""
+import time
+import numpy as np
+
+from lamp_spot import lamp
+from field_vision import COUNT, LABELS
+from field_review import Model, register
+from live_sop import Changeover, Live, evidence, table_visible, window
+
+
+class TopChange(Changeover):
+    def table(self,v,at,img):
+        if v!="top" or self.waiting or at-self.last_sample.get(v,-1e9)<.09:return
+        self.last_sample[v]=at
+        if not table_visible(v,img):
+            self.empty.clear()
+            return
+        self.ready.clear()
+        start,last=self.empty.get(v,(at,at))
+        if not 0<=at-last<.24:start=at
+        self.empty[v]=(start,at)
+        if at-start>=.9:
+            self.images[v]=img
+            self.waiting=True
+            self.hold=False
+            return "removed"
+
+    def pose(self,v,at,img,xy):
+        if v!="top" or not (self.waiting or self.hold):return
+        if xy is None or table_visible(v,img):
+            self.ready.clear()
+            return
+        pts=np.asarray(xy).reshape(-1,2)[:COUNT]
+        if not COUNT or len(pts)!=COUNT or not np.isfinite(pts).all():return
+        start,last,anchor=self.ready.get(v,(at,at,pts))
+        if not 0<=at-last<1.6 or np.max(np.linalg.norm(pts-anchor,axis=1))>12:
+            start,anchor=at,pts
+        self.ready[v]=(start,at,anchor)
+        if at-start>=.4:
+            self.images[v]=img
+            action="loaded" if self.waiting else "resumed"
+            self.waiting=self.hold=False
+            return action
+
+
+def contact(box):
+    # In the overhead perspective the working end faces the image centre.
+    x,y,u,v=box
+    # Perspective makes the tip of a diagonal tool sit farther inside the
+    # bounding box on both axes. Blend continuously for intermediate angles.
+    diagonal=np.clip(((u-x)/max(1.,v-y)-.75)/.35,0.,1.)
+    inset=min(22.+8.*diagonal,.31*(u-x))
+    if abs((x+u)/2-960)<70:
+        px=(x+u)/2
+    else:
+        px=u-inset if x+u<1920 else x+inset
+    return np.array([px,v-15.-13.*diagonal])
+
+
+def pick(points,boxes):
+    ends=np.array([contact(b) for b in boxes])
+    if np.max(np.linalg.norm(ends-ends.mean(axis=0),axis=1))>12:return None
+    # Include all exclusion points in the same vote.
+    distances=np.linalg.norm(ends[:,None,:]-points[None,:,:],axis=2)
+    nearest=np.argsort(distances,axis=1)
+    i=int(nearest[0,0])
+    if not np.all(nearest[:,0]==i) or distances[:,i].max()>38:return None
+    if len(points)>1 and (np.sort(distances,axis=1)[:,1]-distances[:,i]).min()<8:return None
+    return i
+
+
+def decide(model,frames,event):
+    boxes=[]
+    for index in (1,4,7):
+        b,_,_=model.predict(frames[index])
+        if len(b)!=1:return "俯视工具不唯一或缺失"
+        boxes.append(b[0]*1.5)
+    x,y,u,v=map(float,boxes[1])
+    event["toprect"]=[x,y,u-x,v-y]
+    points,n=register(model.loc,"top",frames[4])
+    if points is None:return "俯视配准不足"
+    event["top_inliers"]=int(n)
+    i=pick(points,boxes)
+    if i is None:return "俯视工具未停稳或点位有歧义"
+    key=LABELS[i]
+    event.update(joint=key,votes=3,topmarks=[[key,*map(float,points[i]),True]])
+    if i>=COUNT:
+        event.update(state="other",geometry="other")
+        return "非目标点，未计入"
+    event.update(state="hit",geometry=key)
+    return ""
+
+
+class LampLive(Live):
+    change_type=TopChange
+    lamp_only=True
+
+    def clear(self,at):
+        super().clear(at)
+        self.lamp_preview=None
+        self.last_light=-1e9
+
+    def streams_ready(self,at):
+        return all(v in self.last_packet and abs(at-self.last_packet[v][0])<.32
+                   for v in ("side","top"))
+
+    def observe(self,v,at,img,boxes,pose,registered_now):
+        if v!="top" or not registered_now:return
+        with self.lock:
+            if not self.streams_ready(self.last_at) or self.last_at-at>1.5:return
+        super().observe(v,at,img,boxes,pose,True)
+
+    def read_lamp(self,img,at,arrival):
+        pos=lamp(img)
+        self.lamp_preview=(arrival,pos)
+        if self.hits and at-self.hits[-1][0]>.20:self.queue_light()
+        if pos is not None:
+            if not self.blocked:self.hits.append((at,pos))
+            self.last_light=at
+            if len(self.hits)==4:self.pulse_until=time.monotonic()+1.8
+        elif at-self.last_light>.24:
+            self.blocked=False
+        if self.hits and self.last_light-self.hits[0][0]>1.6:
+            self.blocked=True
+            self.hits.clear()
+        self.dispatch(flush=False,clock=at)
+
+    def queue_light(self):
+        if len(self.hits)>=4:
+            pts=np.array([p for _,p in self.hits])
+            xy=np.median(pts,axis=0)
+            ix=np.flatnonzero(np.linalg.norm(pts-xy,axis=1)<10)
+            if len(ix)>=max(4,.65*len(pts)):
+                t=self.hits[ix[len(ix)//2]][0]
+                self.pending.append((t,(xy.tolist(),len(ix)),self.change.hold))
+        self.hits.clear()
+
+    def _suspend(self,at):
+        self.hits.clear()
+        self.pending.clear()
+        self.lamp_preview=None
+        super()._suspend(at)
+
+    def evaluate(self,piece,at,strong,suspended,buf,motion):
+        # Independent PTS origins. Match host capture clocks around each pulse,
+        # not hand movement, which may be invisible in the overhead camera.
+        offsets={}
+        for v,seq in buf.items():
+            if seq:offsets[v]=float(np.median([r[3]-r[0] for r in seq]))
+        shift=offsets["side"]-offsets["top"] if len(offsets)==2 else None
+        event,images,pairs,targets=evidence(piece.session.start,at,buf,motion,(shift,None))
+        pos,count=strong
+        event.update(lamp_pulse={"demo_only":True,"lit_frames":count},
+                     sidemarks=[["LED",*pos,True]],mode="lamp-demo")
+        side=window(buf["side"],at)
+        top=window(buf["top"],targets["top"])
+        if suspended or side is None or top is None or shift is None:
+            event["reason"]="时钟或双路画面不连续"
+        elif abs(event["side_ms"]-event["top_ms"])>125:
+            event["reason"]="两路到帧时间差过大"
+        else:
+            if self.models is None:self.models={"top":Model("top")}
+            event["reason"]=decide(self.models["top"],top,event)
+        return event,images,pairs

@@ -3,15 +3,16 @@ import argparse
 import json
 import statistics
 from pathlib import Path
-from time import perf_counter
+from time import perf_counter, sleep
 from unittest.mock import patch
 
 import field_station as station
+import live_sop
 from field_events import Session
 from live_sop import Live
 
 
-def benchmark(src):
+def benchmark(src, *, pace_writes=False):
     frames, starts, displays, actions, writes = {}, {}, [], [], []
     replay, process, log = station.replay_frames, Live.process, Session.log
     start = None
@@ -25,6 +26,10 @@ def benchmark(src):
                 writers[view] = station.Recorder(app.out, app.start_time, view)
             for view, image, sec, pts, index in replay(folder):
                 before = frames[view, index] = perf_counter()
+                # Offline only. Include encoder backpressure in elapsed time.
+                writer = writers[view]
+                while pace_writes and writer.pending.qsize()>16 and not writer.failure:
+                    sleep(.004)
                 writers[view].write(image, app.start_time + sec, pts)
                 writes.append((perf_counter() - before)*1000)
                 yield view, image, sec, pts, index
@@ -67,6 +72,8 @@ def benchmark(src):
         feedback.append(1000*(shown-began))
         total.append(1000*(shown-frames["side",event["side"]]))
     metrics = dict(elapsed_s=elapsed, frames=len(writes), actions=len(actions),
+                   mode="lamp-demo" if station.LAMP_ONLY else "demo" if live_sop.DEMO else "production",
+                   pace_writes=pace_writes,
                    write_call_ms=statistics.median(writes), write_total_ms=sum(writes),
                    judge_to_tile_ms=feedback, frame_to_tile_ms=total)
     (app.out/"benchmark.json").write_text(json.dumps(metrics,indent=2),encoding="utf8")
@@ -76,4 +83,11 @@ def benchmark(src):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("recording",type=Path)
-    print(benchmark(parser.parse_args().recording.resolve()))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--demo", action="store_true")
+    mode.add_argument("--lamp-demo", action="store_true")
+    parser.add_argument("--pace-writes", action="store_true", help="Wait if accelerated replay outruns encoders")
+    args = parser.parse_args()
+    station.LAMP_ONLY = args.lamp_demo
+    live_sop.DEMO = args.demo or args.lamp_demo
+    print(benchmark(args.recording.resolve(), pace_writes=args.pace_writes))

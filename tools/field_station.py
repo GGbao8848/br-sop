@@ -24,6 +24,7 @@ from datetime import datetime
 import argparse
 
 TITLES={"side":"侧视","top":"俯视"}
+LAMP_ONLY=False
 
 def point_colors(ok):
     return ("#158353","#ffffff") if ok else ("#ffda67","#463511")
@@ -178,6 +179,7 @@ class Camera:
 
     def start(self):
         self.worker.start()
+        if self.view=="side" and self.live.lamp_only:return
         self.annotator.start()
         self.tracker.start()
 
@@ -345,6 +347,8 @@ class Camera:
         if latest is None:return None
         img,at=latest
         if at==previous:return self.preview
+        if self.view=="side" and getattr(self.live,"lamp_only",False):
+            return self.lamp_image(img,at,visible)
         tool,pose=self.tool_result,self.pose_result
         origin=max(self.stream_start,self.live.origin)
         boxes,red=tool[1:] if tool and origin<=tool[0]<=at and at-tool[0]<=.20 else (None,None)
@@ -356,8 +360,20 @@ class Camera:
         self.render(img,at,boxes,red,hint[1] if tentative else xy,n,visible,tentative)
         return self.preview
 
+    def lamp_image(self,img,at,visible):
+        light=self.live.lamp_preview
+        pos=light[1] if light and 0<=at-light[0]<.15 else None
+        vis=cv.resize(img,(960,540)) if visible else None
+        if visible and pos:
+            cv.circle(vis,(pos[0]//2,pos[1]//2),13,(80,220,255),2)
+        self.preview=(vis,"仅检测红灯 · "+("发现亮点" if pos else "等待红灯"),at)
+        return self.preview
+
     def annotate(self,img,at):
         # Offline replay stays deterministic and uses the original frame.
+        if self.view=="side" and self.live.lamp_only:
+            self.lamp_image(img,at,True)
+            return
         boxes,red,_=self.model.predict(img)
         fresh=at>=self.update
         if fresh:
@@ -405,7 +421,7 @@ def history():
         folder_name=path.parent.name
         if not folder_name.replace("-","").isascii() or not folder_name.replace("-","").isalnum():continue
         count=len(list(path.parent.glob("piece-*/summary.json")))
-        label={"demo":"演示 · 不作验收","production":"现场生产","replay":"录像回放","live":"历史留证","capture":"历史录像"}.get(folder_name[23:])
+        label={"lamp":"俯视定位演示","lampreplay":"俯视定位回放","demo":"演示 · 不作验收","production":"现场生产","replay":"录像回放","live":"历史留证","capture":"历史录像"}.get(folder_name[23:])
         if not label:continue
         stamp=datetime.strptime(folder_name[:15],"%Y%m%d-%H%M%S").strftime("%Y-%m-%d　%H:%M:%S")
         rows.append(f'<a href="{folder_name}/review.html">{stamp}　{label}　{str(count)+" 轮" if count else "记录"}</a>')
@@ -473,7 +489,10 @@ class App:
         self.clock=tk.StringVar(value="未录制")
         self.status={v:tk.StringVar(value="离线") for v in VIEWS}
         self.images={}
-        self.live=Live()
+        if LAMP_ONLY:
+            from lamp_demo import LampLive
+            self.live=LampLive()
+        else:self.live=Live()
         self.tiles=[]
         self.finishing=None
         self.connection_error=""
@@ -507,7 +526,7 @@ class App:
             b=ttk.Button(f,text=t,command=cmd,style=style);b.pack(side="left",padx=4,pady=5);return b
         bar=row(pad=12)
         lab(bar,"BR-SOP  /  演示 · 不作验收" if live_sop.DEMO else "BR-SOP  /  生产检测",font=("Microsoft YaHei UI",18,"bold"))
-        lab(bar,"反向件   ·   双路视觉确认   ·   不控制产线")
+        lab(bar,"俯视定位   ·   侧视红灯   ·   不控制产线" if LAMP_ONLY else "反向件   ·   双路视觉确认   ·   不控制产线")
         btn(bar,"相机设置",self.toggle_settings)
         self.show_side=tk.BooleanVar(value=False)
         self.sound=tk.BooleanVar(value=True)
@@ -644,8 +663,8 @@ class App:
         threading.Thread(target=job,daemon=True).start()
 
     def load(self):
-        self.models={v:Model(v) for v in VIEWS}
-        self.ui.put(("ready",f"模型已就绪 · {self.models['side'].device} · 默认 102 子码流，按开始后自动分轮"))
+        self.models={v:Model(v) for v in VIEWS if not LAMP_ONLY or v=="top"}
+        self.ui.put(("ready",f"模型已就绪 · {self.models['top'].device} · 默认 102 子码流，按开始后自动分轮"))
 
     def select_source(self):
         if self.replay:
@@ -675,15 +694,18 @@ class App:
             self.connection_error=""
             self.save_after_connect=not self.replay and self.remember.get()
             self.stop=threading.Event()
-            self.out=folder("demo" if live_sop.DEMO else "replay" if self.replay else "production")
+            label="demo" if live_sop.DEMO else "replay" if self.replay else "production"
+            if LAMP_ONLY:label="lampreplay" if self.replay else "lamp"
+            self.out=folder(label)
             self.start_time=time.monotonic()
             source="录像回放 · "+self.replay.name if self.replay else "现场生产"
             if live_sop.DEMO:source="演示 · 不作验收"+(" · 回放" if self.replay else "")
+            if LAMP_ONLY:source+=" · 俯视定位 / 侧视红灯"
             self.session=Session(self.out,self.start_time,source,wall)
             self.last_report=self.out/"review.html"
             self.audit_view=None
             self.live.start(self.session)
-            self.cams={v:Camera(v,urls[v],self.stop,self.ui,self.models[v]) for v in VIEWS}
+            self.cams={v:Camera(v,urls[v],self.stop,self.ui,self.models.get(v)) for v in VIEWS}
             for v,c in self.cams.items():
                 c.live=self.live
                 if not self.replay:c.writer=Recorder(self.out,self.start_time,v)
@@ -714,6 +736,10 @@ class App:
                 c.last=time.monotonic()
                 c.annotate(img,at)
             if self.live.tasks.qsize()>1:self.live.tasks.join()
+            # Only unpaced replay can wait for evidence capacity. Never
+            # block the camera threads or wait while holding the live lock.
+            if LAMP_ONLY:
+                with self.live.slots:pass
         session.log("eof",self.live.last_at,frames=counts)
         self.ui.put(("eof","原片结束，正在归档"))
 
@@ -798,7 +824,7 @@ class App:
                 remaining="  ".join(k for k in LABELS[:COUNT] if k not in self.live.checked)
                 status="待确认　"+remaining if remaining else "视觉点位已齐 · 不作放行判定"
                 self.msg.set(status+"　｜　"+self.live.note)
-            else:self.msg.set("请放置工件，双路稳定配准后自动开始。")
+            else:self.msg.set("请放置工件，俯视定位稳定后自动开始。" if LAMP_ONLY else "请放置工件，双路稳定配准后自动开始。")
         else:self.clock.set(self.mode)
         self.root.after(32,self.tick)
 
@@ -815,10 +841,12 @@ if __name__=="__main__":
     parser.add_argument("--replay",type=Path)
     parser.add_argument("--accept",action="store_true")
     parser.add_argument("--demo",action="store_true",help="演示专用弱灯模式，单独归档")
+    parser.add_argument("--lamp-demo",action="store_true",help="俯视定位，侧视仅检测红灯")
     parser.add_argument("--history",action="store_true")
     parser.add_argument("--channel",choices=("101","102"),default="102")
     args=parser.parse_args()
-    live_sop.DEMO=args.demo
+    LAMP_ONLY=args.lamp_demo
+    live_sop.DEMO=args.demo or LAMP_ONLY
     if args.history:
         history()
         raise SystemExit()
