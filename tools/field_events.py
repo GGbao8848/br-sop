@@ -9,6 +9,7 @@ from threading import Lock
 from pathlib import Path
 
 from field_review import cv, np, COUNT, LABELS, VIEWS
+import point_rules
 
 
 def atomic(path, data):
@@ -90,32 +91,15 @@ class Piece:
         self.gaps = []
 
     def next_target(self, accepted):
-        if self.point_order is None:
-            return None
-        return next((code for code in self.point_order if code not in accepted), None)
+        return point_rules.next_target(self.point_order, accepted)
 
     def check_action(self, event):
-        """Single decision worker, before logging or queuing screenshots.
-
-        Use this piece's logged prefix, never the slower archive or current UI.
-        Rejected observations cannot be credited when their turn comes later.
-        """
-        good = self.decided.copy()
-        key = event["geometry"]
-        expected = self.next_target(good)
-        if event["state"] == "hit":
-            if key in good:
-                event["state"] = "repeat"
-            elif self.point_order is not None and key not in self.point_order:
-                event.update(state="unknown", reason="非有效目标编号，需复核")
-            elif self.point_order is not None and key != expected:
-                event.update(state="out_of_order", reason=f"跳号：应测 {expected}，实测 {key}，未计入")
-            else:
-                good.add(key)
-        info = {}
-        if self.point_order is not None:
-            info = dict(expected=expected, next_expected=self.next_target(good))
-            event.update(info)
+        """Apply the point rule to this piece's decision prefix before logging."""
+        good, changes, info = point_rules.decide_point(
+            self.point_order, self.decided, event["geometry"], event["state"],
+        )
+        event.update(changes)
+        event.update(info)
         return good, info
 
     def publish(self):
