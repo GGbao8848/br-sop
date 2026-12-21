@@ -25,6 +25,23 @@ class OrderTests(unittest.TestCase):
         for module in (lamp_demo, field_events):
             self.enterContext(patch.multiple(module, COUNT=3, LABELS=TARGETS + ["N01"]))
 
+    def test_unordered_shift_preserves_validation_and_resets_on_new_piece(self):
+        piece = Piece(self.session, 1, point_order=None)
+        for key, state, expected in [
+            ("P03", "hit", "hit"), ("P03", "hit", "repeat"),
+            ("P01", "unknown", "unknown"), ("N01", "other", "other"),
+            ("P02", "hit", "hit"),
+        ]:
+            event = dict(state=state, geometry=key)
+            piece.decided, info = piece.check_action(event)
+            self.assertEqual(event["state"], expected)
+            self.assertEqual(info, {})
+            self.assertIsNone(piece.next_target(piece.decided))
+        self.assertEqual(piece.decided, {"P03", "P02"})
+        new = Piece(self.session, 2, point_order=None)
+        self.assertFalse(new.decided)
+        self.assertEqual(new.check_action(dict(state="hit", geometry="P03"))[0], {"P03"})
+
     def test_default_and_custom_order(self):
         self.assertEqual(lamp_demo.target_order(), tuple(TARGETS))
         order = lamp_demo.target_order("p02, P01,P03")

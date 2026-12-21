@@ -493,7 +493,7 @@ def replay_frames(folder):
 
 
 class App:
-    def __init__(self,root,replay=None,accept=False,point_order=None):
+    def __init__(self,root,replay=None,accept=False,point_order=None,unordered=False):
         self.replay=replay
         self.accept=accept
         self.audit_view=None
@@ -521,6 +521,8 @@ class App:
         if LAMP_ONLY:
             from lamp_demo import LampLive
             self.live=LampLive(point_order)
+            self.ordered_targets=self.live.point_order
+            self.count_mode=tk.StringVar(value="无序检测" if unordered else "按序检测")
         else:self.live=Live()
         self.tiles=[]
         self.finishing=None
@@ -555,7 +557,12 @@ class App:
             b=ttk.Button(f,text=t,command=cmd,style=style);b.pack(side="left",padx=4,pady=5);return b
         bar=row(pad=12)
         lab(bar,"BR-SOP  /  "+("演示" if live_sop.DEMO else "生产检测"),font=("Microsoft YaHei UI",18,"bold"))
-        lab(bar,"俯视定位 · 侧视红灯 · 按序检测 · 不控制产线" if LAMP_ONLY else "反向件   ·   双路视觉确认   ·   不控制产线")
+        lab(bar,"俯视定位 · 侧视红灯 · 不控制产线" if LAMP_ONLY else "反向件   ·   双路视觉确认   ·   不控制产线")
+        if LAMP_ONLY:
+            self.mode_picker=ttk.Combobox(bar,width=9,textvariable=self.count_mode,
+                                          values=("按序检测","无序检测"),state="readonly")
+            self.mode_picker.pack(side="left",padx=6)
+            self.widgets.append(self.mode_picker)
         btn(bar,"相机设置",self.toggle_settings)
         self.show_side=tk.BooleanVar(value=False)
         self.sound=tk.BooleanVar(value=True)
@@ -613,7 +620,11 @@ class App:
         self.total=lab(title,"",font=("Microsoft YaHei UI",15,"bold"))
         self.outcome=lab(title,"",fg="#365064")
         legend="蓝色 当前应测    黄色 待确认    绿色 已确认" if LAMP_ONLY else "黄色  未测 / 待确认      绿色  已确认"
-        tk.Label(title,text=legend,bg="#eef2f5",fg="#35505d").pack(side="right")
+        self.legend=tk.Label(title,text=legend,bg="#eef2f5",fg="#35505d")
+        self.legend.pack(side="right")
+        if LAMP_ONLY:
+            self.count_mode.trace_add("write",self.refresh_legend)
+            self.refresh_legend()
         strip=tk.Frame(footer,bg="#eef2f5");strip.pack(fill="x")
         for i,code in enumerate(LABELS[:COUNT]):
             strip.columnconfigure(i,weight=1,uniform="points")
@@ -678,6 +689,11 @@ class App:
             self.session.log("display",self.live.last_at,number=number,waiting=waiting,green=green)
             self.audit_view=(waiting,number,good)
         return expected
+
+    def refresh_legend(self,*_):
+        ordered=self.count_mode.get()=="按序检测"
+        self.legend.config(text=("蓝色 当前应测    " if ordered else "任意顺序    ")+
+                           "黄色 待确认    绿色 已确认")
 
     def busy(self,mode):
         self.mode=mode
@@ -747,12 +763,15 @@ class App:
             self.start_time=time.monotonic()
             source="录像回放 · "+self.replay.name if self.replay else "现场生产"
             if live_sop.DEMO:source="演示 · 不作验收"+(" · 回放" if self.replay else "")
-            if LAMP_ONLY:source+=" · 俯视定位 / 侧视红灯 / 按序检测"
+            if LAMP_ONLY:
+                mode=self.count_mode.get()
+                self.live.point_order={"按序检测":self.ordered_targets,"无序检测":None}[mode]
+                source+=" · 俯视定位 / 侧视红灯 / "+mode
             self.session=Session(self.out,self.start_time,source,wall)
             self.last_report=self.out/"review.html"
             self.audit_view=None
             if LAMP_ONLY:
-                self.session.log("setup",self.start_time,detector=self.live.detector_name,point_order=self.live.point_order)
+                self.session.log("setup",self.start_time,detector=self.live.detector_name,count_mode=mode,point_order=self.live.point_order)
             self.live.start(self.session)
             self.cams={v:Camera(v,urls[v],self.stop,self.ui,self.models.get(v)) for v in VIEWS}
             for v,c in self.cams.items():
@@ -833,7 +852,7 @@ class App:
                 if self.accept:self.connection_error=t
                 if self.live.session:self.disconnect(True)
                 elif self.accept:self.root.after(300,self.quit)
-                elif LAMP_ONLY and self.mode=="准备中":messagebox.showerror("顺序检测启动失败",t)
+                elif LAMP_ONLY and self.mode=="准备中":messagebox.showerror("检测启动失败",t)
             elif kind=="ready":
                 self.busy("就绪")
                 if self.accept:self.root.after(100,self.connect.invoke)
@@ -876,7 +895,7 @@ class App:
             self.clock.set(f"{self.mode}  {elapsed//60:02}:{elapsed%60:02}")
             piece=self.live.piece
             if online<2 and not self.replay:self.msg.set("等待双路画面 · 信号中断会自动重连，保留当前进度")
-            elif piece and LAMP_ONLY:
+            elif piece and LAMP_ONLY and (piece.point_order is not None or self.live.change.hold):
                 if self.live.change.hold:self.msg.set("暂停确认 · 等待双路恢复，保留本轮")
                 elif expected:self.msg.set(f"请测 {expected}　｜　跳号不计，轮到时请重新检测")
                 elif len(self.live.checked)==COUNT:self.msg.set("视觉点位已齐 · 不作放行判定")
@@ -902,7 +921,9 @@ if __name__=="__main__":
     parser.add_argument("--accept",action="store_true")
     parser.add_argument("--demo",action="store_true",help="演示专用弱灯模式，单独归档")
     parser.add_argument("--lamp-demo",action="store_true",help="俯视定位，侧视仅检测红灯")
-    parser.add_argument("--point-order",help="仅 --lamp-demo：全部目标编号，逗号分隔；默认按编号递增")
+    rules=parser.add_mutually_exclusive_group()
+    rules.add_argument("--unordered",action="store_true",help="仅 --lamp-demo：无序检测")
+    rules.add_argument("--point-order",help="仅 --lamp-demo：全部目标编号，逗号分隔；默认按编号递增")
     parser.add_argument("--history",action="store_true")
     parser.add_argument("--channel",choices=("101","102"),default="102")
     args=parser.parse_args()
@@ -912,10 +933,10 @@ if __name__=="__main__":
         history()
         raise SystemExit()
     if args.accept and not args.replay:parser.error("--accept 只接受离线录像")
-    if args.point_order is not None and not LAMP_ONLY:parser.error("--point-order 仅适用于 --lamp-demo")
+    if (args.unordered or args.point_order is not None) and not LAMP_ONLY:parser.error("检测模式参数仅适用于 --lamp-demo")
     window=tk.Tk()
     if args.accept:window.attributes("-alpha",0)
-    try:app=App(window,args.replay,args.accept,args.point_order)
+    try:app=App(window,args.replay,args.accept,args.point_order,args.unordered)
     except ValueError as exc:parser.error(str(exc))
     app.inputs["channel"].set(args.channel)
     window.mainloop()
