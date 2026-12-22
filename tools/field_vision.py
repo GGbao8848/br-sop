@@ -40,30 +40,33 @@ def project(points, matrix):
     return cv.perspectiveTransform(np.float32(points).reshape(-1, 1, 2), matrix)[:, 0]
 
 
-def gray(frame):
+def gray(frame, width=1440):
     if frame is None or frame.shape[1] * 9 != frame.shape[0] * 16:
         raise ValueError("Expected an uncropped 16:9 frame")
-    return cv.resize(cv.cvtColor(frame, cv.COLOR_BGR2GRAY), (1440, 810), interpolation=cv.INTER_AREA)
+    return cv.resize(cv.cvtColor(frame, cv.COLOR_BGR2GRAY), (width, width * 9 // 16), interpolation=cv.INTER_AREA)
 
 
 class Locator:
-    def __init__(self, folder, config=None):
-        self.sift = cv.SIFT_create(nfeatures=3200, contrastThreshold=0.024)
+    def __init__(self, folder, config=None, *, width=1440):
+        self.width = width
+        self.sift = cv.SIFT_create(nfeatures=3200 if width == 1440 else 1800, contrastThreshold=0.024)
         self.bf = cv.BFMatcher()
         self.refs = {}
         self.detail = {}
         cfg = json.loads((config or folder / "studs.json").read_text(encoding="utf-8"))
         for name, poly in MASKS.items():
             source=cv.imread(str(folder / (name + ".jpg")))
-            ref = gray(source)
+            ref = gray(source, width)
             if name in CFG.get("fine_exclusions",{}):
                 self.detail[name]=cv.resize(cv.cvtColor(source,cv.COLOR_BGR2GRAY),(1920,1080),interpolation=cv.INTER_AREA)
-            mask = cv.fillPoly(np.zeros_like(ref), [np.int32(np.array(poly) * 1.5)], 255)
+            mask = cv.fillPoly(np.zeros_like(ref), [np.int32(np.array(poly) * (width / 960))], 255)
             key, desc = self.sift.detectAndCompute(ref, mask)
             self.refs[name] = (cfg[name], key, desc)
 
     def locate(self, frame):
-        image = gray(frame)
+        width = self.width
+        scale = width / 1440
+        image = gray(frame, width)
         key, desc = self.sift.detectAndCompute(image, None)
         options = []
         if desc is None or len(desc) < 2:
@@ -75,26 +78,27 @@ class Locator:
                 continue
             a = np.float32([ref_key[m.queryIdx].pt for m in matches])
             b = np.float32([key[m.trainIdx].pt for m in matches])
-            H, inliers = cv.findHomography(a, b, cv.RANSAC, 3.5)
+            H, inliers = cv.findHomography(a, b, cv.RANSAC, 3.5 * scale)
             if H is None or inliers.sum() < 24 or inliers.mean() < 0.45:
                 continue
             use = inliers.ravel().astype(bool)
             err = np.linalg.norm(project(a[use], H) - b[use], axis=1)
             coverage = cv.contourArea(cv.convexHull(a[use])) / image.size
             # Reject the other template matching through a 180 degree rotation.
-            p, q, r = project([[720, 405], [820, 405], [720, 505]], H)
+            p, q, r = project(np.float32([[720, 405], [820, 405], [720, 505]]) * scale, H)
+            q, r = p + (q-p)/scale, p + (r-p)/scale
             if not (55 < (q-p)[0] < 140 and 55 < (r-p)[1] < 140
                     and abs((q-p)[1]) < 42 and abs((r-p)[0]) < 42
-                    and coverage > 0.10 and np.median(err) < 2):
+                    and coverage > 0.10 and np.median(err) < 2 * scale):
                 continue
             def mapped(field):
-                raw = np.float32(config[field]) * (1440 / 3840)
-                return project(raw, H) * (frame.shape[1] / 1440)
+                raw = np.float32(config[field]) * (width / 3840)
+                return project(raw, H) * (frame.shape[1] / width)
             xy = mapped("tip_centers_4k")
             if (xy < 0).any() or (xy >= frame.shape[1::-1]).any():
                 continue
             options.append(dict(template=name, inliers=int(use.sum()),
-                                median_inlier_px=round(float(np.median(err) * frame.shape[1] / 1440), 2),
+                                median_inlier_px=round(float(np.median(err) * frame.shape[1] / width), 2),
                                 points=xy.tolist(), exclude=mapped("nearby_exclusions_4k").tolist()))
         options.sort(key=lambda result: -result["inliers"])
         if not options or (len(options) > 1 and options[0]["inliers"] < 1.5 * options[1]["inliers"]):
@@ -363,3 +367,17 @@ def panel(img,bb,anchors,ids,side):
         if 0<ax<w and 0<ay<h and (LABELS[i] in ids or (not side and i<COUNT)):
             points.append([LABELS[i],round(float(ax),1),round(float(ay),1),LABELS[i] in ids])
     return dict(image=jpeg(crop),w=w,h=h,rect=[x-left,y-top,u-x,v-y],marks=points)
+
+
+class TopLocator:
+    """Match both orientations afresh, including when recovering from occlusion."""
+    def __init__(self, folder):
+        self.fast = Locator(folder, width=960)
+        self.full = Locator(folder)
+
+    def locate(self, frame):
+        result = self.fast.locate(frame)
+        if (result and result["template"] == "B_top" and result["inliers"] >= 60
+                and result["median_inlier_px"] <= 2.5 * frame.shape[1] / 1920):
+            return result
+        return self.full.locate(frame)

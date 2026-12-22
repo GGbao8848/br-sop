@@ -353,6 +353,8 @@ class Camera:
                         previous=None
                 interval=.45 if change.waiting or change.hold else (
                     2.5 if previous is not None and previous[1] is not None else .8)
+                if self.view=="top" and getattr(self.live,"lamp_only",False):
+                    interval=min(interval,1.25)
                 if self.view=="side" and seeded:interval=.45
                 if previous is not None and at-stamp<interval:continue
                 stamp=at
@@ -380,7 +382,8 @@ class Camera:
         tool,pose=self.tool_result,self.pose_result
         origin=max(self.stream_start,self.live.origin)
         boxes,red=tool[1:] if tool and origin<=tool[0]<=at and at-tool[0]<=.20 else (None,None)
-        xy,n=pose[1:] if pose and origin<=pose[0]<=at and at-pose[0]<=3.0 else (None,0)
+        ttl=1.65 if self.view=="top" and getattr(self.live,"lamp_only",False) else 3.0
+        xy,n=pose[1:] if pose and origin<=pose[0]<=at and at-pose[0]<=ttl else (None,0)
         hint=self.preview_hint
         tentative=bool(xy is None and hint and pose and hint[0]==pose[0]
                        and origin<=hint[0]<=at and at-hint[0]<=2.

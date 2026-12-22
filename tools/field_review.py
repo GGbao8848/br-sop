@@ -11,7 +11,7 @@ os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
 import cv2 as cv
 import numpy as np
 from field_vision import (CAL, CFG, COUNT, ROOT, rows, save_csv, SideLocator, associate,
-                          LABELS, movement, Locator, panel, jpeg, redness, detect, ov)
+                          LABELS, movement, Locator, TopLocator, panel, jpeg, redness, detect, ov)
 
 HOME=ROOT/"runs"/"field"
 VIEWS=("side","top")
@@ -34,21 +34,26 @@ class Model:
     def __init__(self,view,detector=None):
         if not COUNT:raise ValueError("缺少本机标定配置 field_private.json")
         self.view=view
-        self.loc=SideLocator() if view=="side" else Locator(CAL)
+        demo = view == "top" and detector is not None
+        self.loc = TopLocator(CAL) if demo else (SideLocator() if view=="side" else Locator(CAL))
         core=ov.Core()
         self.device=os.getenv("BRSOP_DEVICE","CPU").strip().upper()
         if self.device not in core.available_devices and not (
                 self.device=="GPU" and any(d.startswith("GPU.") for d in core.available_devices)):
             raise ValueError(f"OpenVINO 找不到 {self.device}，可用设备 {core.available_devices}")
         options={"PERFORMANCE_HINT":"LATENCY"}
-        if self.device=="CPU":options["INFERENCE_NUM_THREADS"]=4
+        if self.device=="CPU":
+            # Leave headroom for camera decode and concurrent SIFT.
+            options["INFERENCE_NUM_THREADS"]=6 if demo and (os.cpu_count() or 1)>=12 else 4
         if detector is None:
             # Historical dual-detector modes still use their original exports.
             detector=str(ROOT/f"tool_{view}_1214_v1.onnx")
         self.net=core.compile_model(detector,self.device,options)
+        self.request = self.net.create_infer_request() if demo else None
+
     def predict(self,raw):
         small=cv.resize(raw,(1280,720))
-        boxes,scores,_,_=detect(self.net,self.net.output(0),small,640,.5 if self.view=="side" else .3,.45)
+        boxes,scores,_,_=detect(self.net,self.net.output(0),small,640,.5 if self.view=="side" else .3,.45,request=self.request)
         boxes=np.rint(boxes).astype(int)
         red=0
         if len(boxes) and self.view=="side":

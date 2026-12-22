@@ -7,6 +7,7 @@
 模型来源: Megvii-BaseDetection/YOLOX 官方 release 0.1.1rc0 (Apache-2.0)
 """
 import argparse
+from functools import lru_cache
 import json
 import time
 import urllib.request
@@ -75,8 +76,8 @@ def preprocess(img, size, compiled=None):
     return np.ascontiguousarray(x, dtype=np.float32)[None], ratio, pad
 
 
-def decode(outputs, size, conf_thr=0.30):
-    """YOLOX 原始输出 [1, N, 85] -> xyxy, score, class。"""
+@lru_cache(maxsize=4)
+def _grid(size):
     strides = [8, 16, 32]
     grids, expanded = [], []
     for s in strides:
@@ -88,14 +89,20 @@ def decode(outputs, size, conf_thr=0.30):
     grids = np.concatenate(grids, 1).astype(np.float32)
     expanded = np.concatenate(expanded, 1).astype(np.float32)
 
-    out = outputs[0].copy()
-    out[..., :2] = (out[..., :2] + grids) * expanded
-    out[..., 2:4] = np.exp(out[..., 2:4]) * expanded
+    return grids[0], expanded[0]
 
-    obj = out[..., 4]
-    cls_scores = out[..., 5:]
-    mask = obj > conf_thr
-    out, obj, cls_scores = out[mask], obj[mask], cls_scores[mask]
+
+def decode(outputs, size, conf_thr=0.30):
+    """YOLOX 原始输出 [1, N, 85] -> xyxy, score, class。"""
+    # Boolean indexing owns the selected rows even with shared OpenVINO outputs.
+    raw = outputs[0]
+    mask = raw[:, 4] > conf_thr
+    out = raw[mask]
+    grids, expanded = _grid(size)
+    stride = expanded[mask]
+    out[:, :2] = (out[:, :2] + grids[mask]) * stride
+    out[:, 2:4] = np.exp(out[:, 2:4]) * stride
+    obj, cls_scores = out[:, 4], out[:, 5:]
     if len(out) == 0:
         return np.zeros((0, 4)), np.zeros(0), np.zeros(0, dtype=int)
 

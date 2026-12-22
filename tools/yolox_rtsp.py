@@ -40,10 +40,14 @@ def class_color(cls_id):
     return tuple(int(v) for v in rng.integers(50, 255, 3))
 
 
-def detect(compiled, out_port, img, size, conf, iou):
+def detect(compiled, out_port, img, size, conf, iou, *, request=None):
     x, ratio, pad = preprocess(img, size, compiled)
     t0 = time.perf_counter()
-    out = compiled([x])[out_port]
+    if request is None:
+        out = compiled([x])[out_port]
+    else:
+        # Single owner per model. decode copies the output before the next call.
+        out = request.infer([x], share_inputs=True, share_outputs=True)[out_port]
     infer_ms = (time.perf_counter() - t0) * 1000
     boxes, scores, cls = decode(out, size, conf)
     boxes, scores, cls = postprocess(boxes, scores, cls, ratio, pad, iou)

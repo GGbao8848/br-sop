@@ -1,4 +1,5 @@
 """Demo only. Side is a pulse sensor. Only top frames determine the part and stud."""
+from concurrent.futures import ThreadPoolExecutor
 import time
 import numpy as np
 
@@ -113,15 +114,22 @@ def pick(points,boxes):
     return i
 
 
+_pose_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="top-pose")
+
+
 def decide(model,frames,event):
+    # Only the centre image of this pulse can supply its geometry.
+    pose = _pose_worker.submit(register, model.loc, "top", frames[4])
     boxes=[]
-    for index in (1,4,7):
-        b,_,_=model.predict(frames[index])
-        if len(b)!=1:return "俯视工具不唯一或缺失"
-        boxes.append(b[0]*1.5)
+    try:
+        for index in (1,4,7):
+            b,_,_=model.predict(frames[index])
+            if len(b)!=1:return "俯视工具不唯一或缺失"
+            boxes.append(b[0]*1.5)
+    finally:
+        points,n=pose.result()
     x,y,u,v=map(float,boxes[1])
     event["toprect"]=[x,y,u-x,v-y]
-    points,n=register(model.loc,"top",frames[4])
     if points is None:return "俯视配准不足"
     event["top_inliers"]=int(n)
     i=pick(points,boxes)

@@ -49,6 +49,18 @@ class PreviewTests(unittest.TestCase):
                 cam.annotator.join(3)
         self.assertTrue(cam.ui.empty())
 
+    def test_top_lamp_marks_expire_before_next_slow_recovery(self):
+        cam=self.cam
+        cam.view="top"
+        cam.live.lamp_only=True
+        points=np.zeros((11,2))
+        cam.pose_result=(1.,points,100)
+        with patch.object(cam,"render") as render:
+            for stamp,expected in [(2.3,points),(2.7,None)]:
+                cam.latest=self.frame,stamp
+                cam.latest_preview()
+                self.assertIs(render.call_args.args[4],expected)
+
     def test_expired_or_prior_round_boxes_hidden(self):
         self.cam.tool_result=(1.,np.array([[10,10,50,50]]),15)
         for origin,stamp in [(0.,1.4),(1.02,1.04)]:
