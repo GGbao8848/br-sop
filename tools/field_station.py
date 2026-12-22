@@ -521,6 +521,12 @@ class App:
         if LAMP_ONLY:
             from lamp_demo import LampLive
             self.live=LampLive(point_order)
+            from lamp_spot import load_settings
+            self.lamp_path=HOME.parent/"lamp_settings.json"
+            try:
+                self.live.settings=load_settings(self.lamp_path)
+            except (OSError,ValueError,TypeError):
+                messagebox.showwarning("红灯配置无效","本次使用默认设置，请进入红灯调试核对并重新保存。")
             self.ordered_targets=self.live.point_order
             self.count_mode=tk.StringVar(value="无序检测" if unordered else "按序检测")
         else:self.live=Live()
@@ -590,6 +596,9 @@ class App:
         self.close=btn(f,"结束班次",self.end,"Stop.TButton")
         self.review=btn(f,"本班复核",self.open)
         btn(f,"历史复核",history)
+        if LAMP_ONLY:
+            from lamp_panel import show
+            btn(f,"红灯调试",lambda:show(self))
         btn(f,"记录目录",lambda:os.startfile(self.out or HOME))
         self.choose=btn(f,"选择回放" if not self.replay else "切回相机",self.select_source)
         self.source=lab(f,"本机双路相机" if not self.replay else "离线回放 · "+self.replay.name,fg="#06695e")
@@ -771,7 +780,8 @@ class App:
             self.last_report=self.out/"review.html"
             self.audit_view=None
             if LAMP_ONLY:
-                self.session.log("setup",self.start_time,detector=self.live.detector_name,count_mode=mode,point_order=self.live.point_order)
+                self.session.log("setup",self.start_time,detector=self.live.detector_name,count_mode=mode,point_order=self.live.point_order,
+                                 lamp_settings=vars(self.live.settings))
             self.live.start(self.session)
             self.cams={v:Camera(v,urls[v],self.stop,self.ui,self.models.get(v)) for v in VIEWS}
             for v,c in self.cams.items():

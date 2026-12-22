@@ -2,7 +2,7 @@
 import time
 import numpy as np
 
-from lamp_spot import lamp
+from lamp_spot import lamp, DEFAULT
 from field_vision import COUNT, LABELS, ROOT, ov
 from field_review import Model, register
 from live_sop import Changeover, Live, evidence, table_visible, window
@@ -139,6 +139,10 @@ class LampLive(Live):
     change_type=TopChange
     lamp_only=True
 
+    settings=DEFAULT
+    debug=False
+    diagnostic=None
+
     def __init__(self, point_order=None):
         self.point_order = target_order(point_order)
         super().__init__()
@@ -158,8 +162,12 @@ class LampLive(Live):
 
     def clear(self,at):
         super().clear(at)
+        self.debug_frame=None
+        self.diagnostic=None
+        self.last_result=""
         self.lamp_preview=None
         self.last_light=-1e9
+        self.last_pos=None
 
     def streams_ready(self,at):
         return all(v in self.last_packet and abs(at-self.last_packet[v][0])<.32
@@ -172,26 +180,44 @@ class LampLive(Live):
         super().observe(v,at,img,boxes,pose,True)
 
     def read_lamp(self,img,at,arrival):
-        pos=lamp(img)
+        cfg=self.settings
+        info={} if self.debug else None
+        pos=lamp(img,cfg,info)
         self.lamp_preview=(arrival,pos)
-        if self.hits and at-self.hits[-1][0]>.20:self.queue_light()
+        if self.hits and at-self.hits[-1][0]>cfg.gap/1000:self.queue_light()
         if pos is not None:
+            # A distant reflection must not merge with the next real pulse.
+            if self.last_pos is not None and np.linalg.norm(np.subtract(pos,self.last_pos))>max(32,3*cfg.jitter):
+                if self.hits:self.queue_light()
+                self.blocked=False
+            self.last_pos=pos
             if not self.blocked:self.hits.append((at,pos))
             self.last_light=at
-            if len(self.hits)==4:self.pulse_until=time.monotonic()+1.8
-        elif at-self.last_light>.24:
+            if len(self.hits)==cfg.frames:self.pulse_until=time.monotonic()+1.8
+        elif at-self.last_light>max(.24,cfg.gap/1000):
             self.blocked=False
-        if self.hits and self.last_light-self.hits[0][0]>1.6:
+        if self.hits and self.last_light-self.hits[0][0]>cfg.duration/1000:
             self.blocked=True
+            self.last_result="长亮已排除"
             self.hits.clear()
+        if info is not None:
+            if self.blocked:info["reason"]="长亮已排除，等待熄灭"
+            elif pos:info["reason"]="候选稳定性待判定" if len(self.hits)>=cfg.frames else "采集亮灯帧"
+            info.update(frames=len(self.hits),result=self.last_result,arrival=arrival)
+            self.diagnostic=info
+            self.debug_frame=(time.monotonic(),img)
         self.dispatch(flush=False,clock=at)
 
     def queue_light(self):
-        if len(self.hits)>=4:
+        cfg=self.settings
+        if self.hits:self.last_result=f"仅 {len(self.hits)} 帧，未触发"
+        if len(self.hits)>=cfg.frames:
             pts=np.array([p for _,p in self.hits])
             xy=np.median(pts,axis=0)
-            ix=np.flatnonzero(np.linalg.norm(pts-xy,axis=1)<10)
-            if len(ix)>=max(4,.65*len(pts)):
+            ix=np.flatnonzero(np.linalg.norm(pts-xy,axis=1)<cfg.jitter)
+            self.last_result="位置不稳，未触发"
+            if len(ix)>=max(cfg.frames,.65*len(pts)):
+                self.last_result=f"已触发 {len(ix)} 帧，交俯视确认"
                 t=self.hits[ix[len(ix)//2]][0]
                 self.pending.append((t,(xy.tolist(),len(ix)),self.change.hold))
         self.hits.clear()
@@ -199,6 +225,9 @@ class LampLive(Live):
     def _suspend(self,at):
         self.hits.clear()
         self.pending.clear()
+        self.debug_frame=None
+        self.diagnostic=None
+        self.last_result=""
         self.lamp_preview=None
         super()._suspend(at)
 
