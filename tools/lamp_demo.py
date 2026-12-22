@@ -5,7 +5,7 @@ import numpy as np
 from lamp_spot import lamp, DEFAULT
 from field_vision import COUNT, LABELS, ROOT, ov
 from field_review import Model, register
-from live_sop import Changeover, Live, evidence, table_visible, window
+from live_sop import Changeover, ClipWindow, FRAME_PERIOD, Live, evidence, table_visible, window
 
 
 class TopChange(Changeover):
@@ -162,6 +162,7 @@ class LampLive(Live):
 
     def clear(self,at):
         super().clear(at)
+        self.tails=[]
         self.debug_frame=None
         self.diagnostic=None
         self.last_result=""
@@ -231,14 +232,43 @@ class LampLive(Live):
         self.lamp_preview=None
         super()._suspend(at)
 
-    def evaluate(self,piece,at,strong,suspended,buf,motion):
-        # Independent PTS origins. Match host capture clocks around each pulse,
-        # not hand movement, which may be invisible in the overhead camera.
-        offsets={}
-        for v,seq in buf.items():
-            if seq:offsets[v]=float(np.median([r[3]-r[0] for r in seq]))
-        shift=offsets["side"]-offsets["top"] if len(offsets)==2 else None
-        event,images,pairs,targets=evidence(piece.session.start,at,buf,motion,(shift,None))
+    def collect_tails(self, flush=False):
+        if self.tails:
+            self.tails=[clip for clip in self.tails if not clip.collect(self.buffers,flush)]
+
+    def dispatch(self,flush=True,clock=None):
+        # Called under the ingest lock. The pulse has ended, so no provisional
+        # green can be produced by a long light or an unstable cluster.
+        if flush:self.queue_light()
+        while self.pending and self.piece:
+            at,strong,suspended=self.pending[0]
+            buf=self.buffers
+            # Independent device clocks: freeze the median arrival offset once
+            # for both the decision and the later clip, never re-align on playback.
+            offsets={v:float(np.median([r[3]-r[0] for r in seq]))
+                     for v,seq in buf.items() if seq}
+            shift=offsets["side"]-offsets["top"] if len(offsets)==2 else None
+            clip=ClipWindow(at,shift)
+            # Wait for the four following frames used by the continuity gate,
+            # not for the 22 following frames used in the review video.
+            if not flush and any(not buf[v] or buf[v][-1][0] < target+4*FRAME_PERIOD-1e-6
+                                 for v,target in clip.targets.items()):
+                if not buf["side"] or buf["side"][-1][0]-at < 1.:break
+            self.pending.popleft()
+            if not self.slots.acquire(blocking=False):
+                self.problem("分析积压，缺少动作证据，请复核原片")
+                continue
+            if not clip.collect(buf,flush):
+                self.tails.append(clip)
+            # A valid 9-frame window spans at most 4 x 80 ms + 50 ms rounding per side.
+            snapshot={v:[row for row in seq if abs(row[0]-clip.targets[v])<.38]
+                      for v,seq in buf.items()}
+            self.tasks.put(("event",self.piece,at,strong,suspended,snapshot,clip))
+        if flush:self.collect_tails(True)
+
+    def evaluate(self,piece,at,strong,suspended,buf,clip):
+        shift=clip.shift
+        event,images,pairs,targets=evidence(piece.session.start,at,buf,None,(shift,None),clip)
         pos,count=strong
         event.update(lamp_pulse={"demo_only":True,"lit_frames":count},
                      sidemarks=[["LED",*pos,True]],mode="lamp-demo")

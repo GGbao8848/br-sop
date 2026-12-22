@@ -12,7 +12,7 @@ from field_events import Session
 from live_sop import Live
 
 
-def benchmark(src, *, pace_writes=False, point_order=None):
+def benchmark(src, *, pace_writes=False, point_order=None, unordered=False, realtime=False):
     frames, starts, displays, actions, writes = {}, {}, [], [], []
     replay, process, log = station.replay_frames, Live.process, Session.log
     start = None
@@ -25,6 +25,8 @@ def benchmark(src, *, pace_writes=False, point_order=None):
             for view in station.VIEWS:
                 writers[view] = station.Recorder(app.out, app.start_time, view)
             for view, image, sec, pts, index in replay(folder):
+                if realtime:
+                    sleep(max(0.,start+sec-perf_counter()))
                 before = frames[view, index] = perf_counter()
                 # Offline only. Include encoder backpressure in elapsed time.
                 writer = writers[view]
@@ -54,7 +56,7 @@ def benchmark(src, *, pace_writes=False, point_order=None):
             patch.object(Session, "log", trace):
         root = station.tk.Tk()
         root.attributes("-alpha", 0)
-        app = station.App(root, src, True, point_order)
+        app = station.App(root, src, True, point_order, unordered)
         root.mainloop()
     if app.connection_error:raise RuntimeError(app.connection_error)
     if not writes or app.live.warning:
@@ -65,16 +67,21 @@ def benchmark(src, *, pace_writes=False, point_order=None):
         events.extend(json.loads(path.read_text(encoding="utf8"))["events"])
     if len(events) != len(actions):
         raise RuntimeError("Decision and archive counts differ")
-    feedback, total = [], []
+    feedback, total, decision, render = [], [], [], []
     for (number, point, state, began, logged), event in zip(actions, events):
+        frame = frames.get(("side", event["side"]))
+        if frame is not None:
+            decision.append(1000*(logged-frame))
         if state != "hit":
             continue
         shown = next(t for n, green, t in displays if n == number and point in green and t >= logged)
+        render.append(1000*(shown-logged))
         feedback.append(1000*(shown-began))
         total.append(1000*(shown-frames["side",event["side"]]))
     metrics = dict(elapsed_s=elapsed, frames=len(writes), actions=len(actions),
                    mode="lamp-demo" if station.LAMP_ONLY else "demo" if live_sop.DEMO else "production",
-                   pace_writes=pace_writes,
+                   pace_writes=pace_writes, realtime=realtime, unordered=unordered,
+                   frame_to_decision_ms=decision, log_to_tile_ms=render,
                    write_call_ms=statistics.median(writes), write_total_ms=sum(writes),
                    judge_to_tile_ms=feedback, frame_to_tile_ms=total)
     (app.out/"benchmark.json").write_text(json.dumps(metrics,indent=2),encoding="utf8")
@@ -88,10 +95,14 @@ if __name__ == "__main__":
     mode.add_argument("--demo", action="store_true")
     mode.add_argument("--lamp-demo", action="store_true")
     parser.add_argument("--pace-writes", action="store_true", help="Wait if accelerated replay outruns encoders")
-    parser.add_argument("--point-order", help="Comma-separated target order for --lamp-demo")
+    order = parser.add_mutually_exclusive_group()
+    order.add_argument("--unordered", action="store_true", help="Unordered lamp detection")
+    parser.add_argument("--realtime", action="store_true", help="Pace input by source clocks; decode stalls can still delay replay")
+    order.add_argument("--point-order", help="Comma-separated target order for --lamp-demo")
     args = parser.parse_args()
-    if args.point_order is not None and not args.lamp_demo:
-        parser.error("--point-order requires --lamp-demo")
+    if (args.point_order is not None or args.unordered) and not args.lamp_demo:
+        parser.error("Point mode requires --lamp-demo")
     station.LAMP_ONLY = args.lamp_demo
     live_sop.DEMO = args.demo or args.lamp_demo
-    print(benchmark(args.recording.resolve(), pace_writes=args.pace_writes, point_order=args.point_order))
+    print(benchmark(args.recording.resolve(), pace_writes=args.pace_writes, point_order=args.point_order,
+                    unordered=args.unordered, realtime=args.realtime))

@@ -205,7 +205,49 @@ def judge(models,frames,event,extra,context=(),center=0.):
     return ""
 
 
-def evidence(start, center, buf, motion, timing=None):
+CLIP_RADIUS = 22
+FRAME_PERIOD = .04
+PAIR_TOLERANCE = .031
+
+
+def clip_pairs(buf, targets):
+    return [[row[2] if row else None for row in
+             (nearest(buf[v], targets[v]+i*FRAME_PERIOD, PAIR_TOLERANCE) for v in VIEWS)]
+            for i in range(-CLIP_RADIUS, CLIP_RADIUS+1)]
+
+
+class ClipWindow:
+    """One immutable alignment per action. Only ingest can seal the frame set."""
+    def __init__(self, center, shift):
+        self.shift = shift
+        self.targets = {"side": center, "top": center+(shift or 0.)}
+        self.ready = threading.Event()
+        self.frames = None
+
+    def collect(self, buffers, flush=False):
+        if self.ready.is_set():
+            return True
+        end = CLIP_RADIUS*FRAME_PERIOD + PAIR_TOLERANCE
+        if not flush and any(not buffers[v] or buffers[v][-1][0] < self.targets[v]+end
+                             for v in VIEWS):
+            return False
+        # Snapshot references only; frame selection and encoding run off the ingest thread.
+        self.frames = {v: [row for row in buffers[v] if abs(row[0]-self.targets[v]) <= end+1e-6]
+                       for v in VIEWS}
+        self.ready.set()
+        return True
+
+    def encode(self, path):
+        if not self.ready.wait(4):
+            raise TimeoutError("clip tail not received")
+        pairs = clip_pairs(self.frames, self.targets)
+        self.frames = None
+        missing = {v: sum(pair[k] is None for pair in pairs) for k,v in enumerate(VIEWS)}
+        write_clip(path, pairs)
+        return missing
+
+
+def evidence(start, center, buf, motion, timing=None, clip=None):
     dt,cc=timing if timing is not None else align(motion["side"],motion["top"],center) or (None,None)
     targets={"side":center,"top":center+(dt or 0.)}
     rows={v:nearest(buf[v],targets[v]) for v in VIEWS}
@@ -215,10 +257,7 @@ def evidence(start, center, buf, motion, timing=None):
     for v,row in rows.items():
         event[v]=row[4] if row else None
         event[v+"_ms"]=round((row[3]-start)*1000) if row else None
-    pairs=[]
-    for i in range(-22,23):
-        pair=[nearest(buf[v],targets[v]+i*.04,.031) for v in VIEWS]
-        pairs.append([row[2] if row else None for row in pair])
+    pairs=clip if clip is not None else clip_pairs(buf,targets)
     return event,images,pairs,targets
 
 
@@ -402,6 +441,7 @@ class Live:
                         at=arrival
             self.last_packet[v]=(arrival,pts,at)
             if self.lamp_only and not self.streams_ready(arrival):
+                self.collect_tails(flush=True)
                 self.change.reset_proof()
                 self.hits.clear()
                 self.pending.clear()
@@ -418,7 +458,9 @@ class Live:
             buf=self.buffers[v]
             buf.append((at,pts,img,arrival,index))
             if self.lamp_only:
+                self.collect_tails()
                 if v=="side":self.read_lamp(img,at,arrival)
+                elif self.pending:self.dispatch(flush=False)
                 return
             prev=self.previous[v]
             if prev:self.motion[v].append((at,float(np.minimum(cv.absdiff(small,prev[0]),65).mean())))
@@ -495,11 +537,25 @@ class Live:
                 self.tasks.task_done()
 
     def archive_worker(self):
+        # Only this worker mutates the reports, even when a clip finishes after removal.
+        clips=deque()
+        def finish_clips(drain=False):
+            while clips and (drain or clips[0][-1].done()):
+                owner,event,path,future=clips.popleft()
+                try:
+                    owner.complete_clip(event,path,future)
+                    if "片段写入失败" in owner.issues:
+                        self.warning="片段写入失败，请检查记录目录"
+                except Exception as exc:
+                    self.warning="复核更新失败 · "+type(exc).__name__
         while True:
-            job=self.archives.get()
+            finish_clips()
+            try:job=self.archives.get(timeout=.05 if clips else None)
+            except queue.Empty:continue
             try:
                 kind,piece,*args=job
                 if kind=="done":
+                    finish_clips(drain=True)
                     piece.set()
                     continue
                 if kind in ("open","close"):
@@ -522,7 +578,20 @@ class Live:
                     piece.issues.add(args[1])
                     if len(piece.gaps)<=5:piece.publish()
                 elif kind=="event":
-                    self.persist(piece,*args)
+                    event,images,pairs=args
+                    if isinstance(pairs,ClipWindow):
+                        path=piece.screenshots(event,images)
+                        piece.save(event)
+                        if len(clips)>=3:
+                            event["clipNote"]="编码积压，请复核原片"
+                            piece.issues.add(event["clipNote"])
+                            self.warning=event["clipNote"]
+                            piece.publish()
+                        else:
+                            clips.append((piece,event,path,self.encoder.submit(pairs.encode,path)))
+                    else:
+                        self.persist(piece,*args)
+                    images=pairs=None
             except Exception as exc:
                 self.warning="证据处理异常，请检查记录目录 · "+type(exc).__name__
             finally:
@@ -536,8 +605,8 @@ class Live:
         else:evaluate_event(self.models,event,targets,buf,strong)
         return event,images,pairs
 
-    def process(self,piece,at,strong,suspended,buf,motion):
-        event,images,pairs=self.evaluate(piece,at,strong,suspended,buf,motion)
+    def process(self,piece,at,strong,suspended,buf,context):
+        event,images,pairs=self.evaluate(piece,at,strong,suspended,buf,context)
         event["time"]=piece.session.stamp(at)
         key=event["geometry"]
         good,order_info=piece.check_action(event)

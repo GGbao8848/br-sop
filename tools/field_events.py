@@ -178,10 +178,14 @@ class Piece:
 
     def complete_clip(self,event,path,future):
         try:
-            future.result()
+            missing=future.result()
             event["clip"]=path.name
             event["clipNote"]="左侧视 · 右俯视，黑帧表示该路缺帧。" + (
                 "对时不确定，两路画面仅供分别核对。" if event.get("offset_ms") is None else "")
+            if isinstance(missing,dict) and any(missing.values()):
+                event["clipMissing"]=missing
+                event["clipNote"]+=f" 缺帧：侧视 {missing['side']}，俯视 {missing['top']}，需复核。"
+                self.issues.add("复核片段缺帧")
         except Exception:
             event["clipNote"]="片段写入失败，请查看截图和原始录像"
             self.issues.add("片段写入失败")
