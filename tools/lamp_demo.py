@@ -3,16 +3,18 @@ from concurrent.futures import ThreadPoolExecutor
 import time
 import numpy as np
 
+from station_runtime import Lifecycle
 from lamp_spot import lamp, DEFAULT
 from field_vision import COUNT, LABELS, ROOT, ov
 from field_review import Model, register
 from live_sop import Changeover, ClipWindow, FRAME_PERIOD, Live, evidence, table_visible, window
 
 
-class TopChange(Changeover):
+class TopChange(Lifecycle, Changeover):
     def __init__(self, scene=None):
         super().__init__()
         self.scene=scene
+        self.reset_proof()
 
     def is_empty(self,img):
         if self.scene is None:
@@ -23,23 +25,25 @@ class TopChange(Changeover):
         if v!="top" or self.waiting or at-self.last_sample.get(v,-1e9)<.09:return
         self.last_sample[v]=at
         if not self.is_empty(img):
+            self.removing(False)
             previous=self.empty.pop(v,None)
             if previous and previous[1]-previous[0]>=.24 and not self.hold:
                 return "uncertain"
             return
+        self.removing(True)
         self.ready.clear()
         start,last=self.empty.get(v,(at,at))
         if not 0<=at-last<.24:start=at
         self.empty[v]=(start,at)
         if at-start>=.9:
             self.images[v]=img
-            self.waiting=True
-            self.hold=False
+            self.removed()
             return "removed"
 
     def pose(self,v,at,img,xy):
         if v!="top" or not self.waiting or self.hold:return
         if xy is None or self.is_empty(img):
+            self.loading(False)
             self.ready.clear()
             return
         pts=np.asarray(xy).reshape(-1,2)[:COUNT]
@@ -47,10 +51,11 @@ class TopChange(Changeover):
         start,last,anchor=self.ready.get(v,(at,at,pts))
         if not 0<=at-last<1.6 or np.max(np.linalg.norm(pts-anchor,axis=1))>12:
             start,anchor=at,pts
+        self.loading(True)
         self.ready[v]=(start,at,anchor)
         if at-start>=.4:
             self.images[v]=img
-            self.waiting=False
+            self.loaded()
             return "loaded"
 
 
@@ -263,7 +268,7 @@ class LampLive(Live):
 
     def _suspend(self,at):
         if self.piece:
-            self.piece.interrupted=True
+            self.piece.interrupt()
         self.hits.clear()
         self.pending.clear()
         self.debug_frame=None
@@ -303,7 +308,7 @@ class LampLive(Live):
             # A valid 9-frame window spans at most 4 x 80 ms + 50 ms rounding per side.
             snapshot={v:[row for row in seq if abs(row[0]-clip.targets[v])<.38]
                       for v,seq in buf.items()}
-            self.tasks.put(("event",self.piece,at,strong,suspended,snapshot,clip))
+            self.enqueue_event(at,strong,suspended,snapshot,clip)
         if flush:self.collect_tails(True)
 
     def evaluate(self,piece,at,strong,suspended,buf,clip):

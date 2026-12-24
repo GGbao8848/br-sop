@@ -33,13 +33,13 @@ class OrderTests(unittest.TestCase):
             ("P02", "hit", "hit"),
         ]:
             event = dict(state=state, geometry=key)
-            piece.decided, info = piece.check_action(event)
+            _, info = piece.commit(event)
             self.assertEqual(event["state"], expected)
             self.assertEqual(info, {})
-            self.assertIsNone(piece.next_target(piece.decided))
-        self.assertEqual(piece.decided, {"P03", "P02"})
+            self.assertIsNone(piece.next_target(piece.checked))
+        self.assertEqual(piece.checked, {"P03", "P02"})
         new = Piece(self.session, 2, point_order=None)
-        self.assertFalse(new.decided)
+        self.assertFalse(new.checked)
         self.assertEqual(new.check_action(dict(state="hit", geometry="P03"))[0], {"P03"})
 
     def test_default_and_custom_order(self):
@@ -48,9 +48,9 @@ class OrderTests(unittest.TestCase):
         piece = Piece(self.session, 1, point_order=order)
         for key, state in [("P01", "out_of_order"), ("P02", "hit"), ("P01", "hit")]:
             event = dict(state="hit", geometry=key)
-            piece.decided, _ = piece.check_action(event)
+            piece.commit(event)
             self.assertEqual(event["state"], state)
-        self.assertEqual(piece.next_target(piece.decided), "P03")
+        self.assertEqual(piece.next_target(piece.checked), "P03")
 
     def test_no_partial_duplicate_or_unknown_config(self):
         for value in ("", "P01,P02", "P01,P01,P03", "P01,P02,N01", "P01,P02,P03,"):
@@ -113,15 +113,15 @@ class OrderTests(unittest.TestCase):
             order = lamp_demo.target_order()
         piece = Piece(self.session, 1, point_order=order)
         for expected in targets:
-            self.assertEqual(piece.next_target(piece.decided), expected)
+            self.assertEqual(piece.next_target(piece.checked), expected)
             event = dict(geometry=expected, state="hit")
-            piece.decided, _ = piece.check_action(event)
+            piece.commit(event)
             self.assertEqual(event["state"], "hit")
-        self.assertIsNone(piece.next_target(piece.decided))
+        self.assertIsNone(piece.next_target(piece.checked))
         event = dict(geometry="P01", state="hit")
-        piece.decided, _ = piece.check_action(event)
+        piece.commit(event)
         self.assertEqual(event["state"], "repeat")
-        self.assertEqual(piece.decided, set(targets))
+        self.assertEqual(piece.checked, set(targets))
 
     def test_delayed_previous_piece_cannot_advance_current_piece(self):
         live = lamp_demo.LampLive()
@@ -132,9 +132,9 @@ class OrderTests(unittest.TestCase):
         with patch.object(live, "evaluate", return_value=(result,{},[])), patch("live_sop.write_clip"):
             self.assertTrue(live.slots.acquire(timeout=5))
             live.process(previous,1.,None,False,{}, {})
-            self.assertEqual(previous.decided, {"P01"})
+            self.assertEqual(previous.checked, {"P01"})
             self.assertEqual(current.next_target(live.checked), "P01")
-            self.assertFalse(current.decided)
+            self.assertFalse(current.checked)
             self.assertTrue(live.feedback.empty())
             self.assertTrue(live.stop().wait(5))
 
@@ -185,7 +185,7 @@ class OrderTests(unittest.TestCase):
         piece = Piece(self.session, 1, point_order=tuple(TARGETS))
         for key in ["P02"] + TARGETS:
             event = dict(state="hit", geometry=key)
-            piece.decided, _ = piece.check_action(event)
+            piece.commit(event)
             piece.save(event)
         data = json.loads((piece.out/"summary.json").read_text(encoding="utf8"))
         self.assertEqual(data["missing"], [])

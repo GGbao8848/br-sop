@@ -61,7 +61,7 @@ class SceneTests(unittest.TestCase):
     def test_short_empty_and_outage_both_require_new_empty_proof(self):
         for short in (False,True):
             change=demo.TopChange(self.scene)
-            change.waiting=False
+            change.loading(True); change.loaded()
             if short:
                 for i in range(5):
                     change.table("top",.12*i,self.gray)

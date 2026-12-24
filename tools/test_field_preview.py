@@ -73,6 +73,7 @@ class PreviewTests(unittest.TestCase):
     def test_pose_only_preserves_tool_hint(self):
         live=SimpleNamespace(lock=threading.Lock(),session=True,origin=0,piece=object(),
                              hint="new",change=Mock())
+        live.change.waiting=False
         live.change.pose.return_value=None
         station.Live.observe(live,"side",1.,self.frame,None,None,True)
         self.assertEqual(live.hint,"new")

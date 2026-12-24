@@ -88,12 +88,13 @@ class TopLampTests(unittest.TestCase):
         live.lock = threading.Lock()
         live.session = SimpleNamespace(start=0.)
         live.clear(0.)
-        live.checked = {"P01"}
         live.last_at, live.offsets = 1., {}
-        live.piece = SimpleNamespace()
+        live.piece = SimpleNamespace(checked={'P01'},interrupt=lambda:None)
+        from station_runtime import Health
+        live.health=Health()
         live.tasks = queue.Queue()
         live.change = demo.TopChange()
-        live.change.waiting = False
+        live.change.loading(True); live.change.loaded()
         live.last_packet = {"side": (0., 1, 0.)}
         for i in range(40):
             live.feed("top", None, 1+i*.04, 1+i*40, i)

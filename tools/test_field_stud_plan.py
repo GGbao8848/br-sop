@@ -87,7 +87,7 @@ class StationPlanTests(unittest.TestCase):
         app.tiles=[]
         self.piece = Piece.__new__(Piece)
         self.piece.point_order = TARGETS
-        self.piece.decided = set()
+        self.piece.checked = set()
         self.piece.order_errors = 0
         app.live.piece = self.piece
         self.app.switch_left()
@@ -114,7 +114,7 @@ class StationPlanTests(unittest.TestCase):
     def action(self, code, state="hit"):
         event=dict(geometry=code, state=state)
         self.app.live.checked, _ = self.piece.check_action(event)
-        self.piece.decided=self.app.live.checked.copy()
+        self.piece.checked=self.app.live.checked.copy()
         return event["state"]
 
     def test_initial_draw_waits_for_dimensions_and_recovers_on_map(self):

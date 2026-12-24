@@ -20,7 +20,7 @@ class ClipTailTests(unittest.TestCase):
         self.live = live = LampLive()
         live.start(Session(Path(folder.name), 0.))
         self.piece = live.piece = Piece(live.session, 1, point_order=("P01", "P02"))
-        live.change.waiting = False
+        live.change.loading(True); live.change.loaded()
         live.models = {"top": None}
         self.saved = []
         self.started = threading.Event()

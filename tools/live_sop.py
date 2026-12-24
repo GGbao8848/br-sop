@@ -1,7 +1,9 @@
 """Local streaming gate. Keep raw video writers independent of review load."""
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+import json
 import threading
+from station_runtime import Action, Health, Lane
 import queue
 import time
 from field_review import Model, register, cv, np, VIEWS
@@ -282,11 +284,14 @@ class Live:
 
     def __init__(self):
         self.lock=threading.Lock()
-        self.inputs=queue.Queue(maxsize=20)
-        self.tasks=queue.Queue()
-        self.archives=queue.Queue(maxsize=24)
-        self.feedback=queue.SimpleQueue()
+        self.inputs=Lane(20)
+        self.tasks=Lane(48)
+        self.archives=Lane(12)
+        self.feedback=Lane(32)
+        self.health=Health()
         self.slots=threading.BoundedSemaphore(3)
+        # Do not let stalled JPEG or filesystem writes take all inference permits.
+        self.media=threading.BoundedSemaphore(3)
         self.encoder=ThreadPoolExecutor(max_workers=1,thread_name_prefix="clip")
         self.models=None
         self.session=self.piece=None
@@ -303,9 +308,22 @@ class Live:
         threading.Thread(target=self.archive_worker,daemon=True).start()
         threading.Thread(target=self.worker,daemon=True).start()
 
+    @property
+    def checked(self):
+        return self.piece.checked if self.piece else frozenset()
+
+    def metrics(self):
+        return self.health.snapshot({k:getattr(self,k) for k in ("inputs","tasks","archives","feedback")})
+
+    def enqueue_event(self,*args):
+        if self.tasks.qsize()>=40:
+            self.slots.release()
+            self.problem("判定积压，动作无法计入，请复核原片")
+            return
+        self.tasks.put_nowait(("event",self.piece,*args,Action.new(self.piece)))
+
     def clear(self,at):
         self.origin=at
-        self.checked=set()
         self.gap_count=0
         self.note="等待双路确认"
         self.last_state=None
@@ -321,6 +339,10 @@ class Live:
     def start(self,session):
         with self.lock:
             if self.session:raise RuntimeError("已有任务正在运行")
+            session.ledger.begin_shift()
+            self.health=Health()
+            for lane in (self.inputs,self.tasks,self.archives,self.feedback):
+                lane.peak=lane.qsize()
             self.clear(session.start)
             self.change=self.change_type()
             self.warning=""
@@ -348,6 +370,13 @@ class Live:
         with self.lock:
             if not self.session or at<self.origin:return
             if registered_now:
+                # Never block while holding the ingest lock. Keep capacity for
+                # in-flight events, close and stop, even if disk writes stall.
+                if self.change.waiting and self.tasks.qsize()>=36:
+                    self.change.reset_proof()
+                    self.warning="归档积压，暂停开轮"
+                    self.health.add("admission_paused")
+                    return
                 action=self.change.pose(v,at,img,pose)
                 if action:
                     stamp=max(at,self.last_at)
@@ -355,7 +384,14 @@ class Live:
                         self.number+=1
                         self.clear(stamp)
                         self.warning=""
-                        self.piece=Piece(self.session,self.number,stamp,self.point_order)
+                        try:
+                            self.piece=Piece(self.session,self.number,stamp,self.point_order)
+                        except Exception:
+                            self.session.failed=True
+                            self.warning="无法建立轮次，停止计点，请检查存储后重新开班"
+                            self.health.add("storage_errors")
+                            self.change.fault()
+                            return
                         self.piece.gaps.extend(self.wait_gaps)
                         self.piece.issues.update(self.wait_issues)
                         self.gap_count=len(self.wait_gaps)
@@ -393,7 +429,13 @@ class Live:
 
     def problem(self,text):
         self.warning=text
-        if self.piece:self.tasks.put(("issue",self.piece,text))
+        if self.piece:
+            self.health.add("warning")
+            if self.tasks.qsize()<32:
+                self.tasks.put_nowait(("issue",self.piece,text))
+            else:
+                self.piece.overloaded=True
+                self.health.add("coalesced")
         else:self.wait_issues.add(text)
 
     def ingest(self):
@@ -405,9 +447,9 @@ class Live:
                     with self.lock:
                         if incomplete:self.problem("录制中断")
                         self.finish_piece("中断归档" if incomplete else reason,self.last_at)
-                        self.session=None
+                        session,self.session=self.session,None
                         self.buffers={v:deque() for v in VIEWS}
-                        self.tasks.put(("done",done))
+                    self.tasks.put(("done",done,session))
                 else:self.feed(*packet)
             except Exception:self.problem("实时分析异常，需复核原片")
             finally:self.inputs.task_done()
@@ -432,7 +474,9 @@ class Live:
                     bounds=[v,round((last_at-self.session.start)*1000),round((at-self.session.start)*1000)]
                     issue=("侧视" if v=="side" else "俯视")+f"源时间跳变 {round(gap)} ms"
                     self.session.log("gap",arrival,view=v,number=self.piece.number if self.piece else None,bounds=bounds)
-                    if self.piece:self.tasks.put(("gap",self.piece,bounds,issue))
+                    if self.piece:
+                        if self.tasks.qsize()<32:self.tasks.put_nowait(("gap",self.piece,bounds,issue))
+                        else:self.problem(issue)
                     else:
                         self.wait_gaps.append(bounds)
                         self.wait_issues.add("上件期间"+issue)
@@ -516,9 +560,9 @@ class Live:
             if not flush and clock-self.pending[0][0]<1.0:break
             center,strong,suspended=self.pending.popleft()
             if self.slots.acquire(blocking=False):
-                self.tasks.put(("event",self.piece,center,strong,suspended,
-                                {k:list(a) for k,a in self.buffers.items()},
-                                {k:list(a) for k,a in self.motion.items()}))
+                self.enqueue_event(center,strong,suspended,
+                                   {k:list(a) for k,a in self.buffers.items()},
+                                   {k:list(a) for k,a in self.motion.items()})
             else:self.problem("分析积压，缺少动作证据，请复核原片")
 
     def worker(self):
@@ -538,8 +582,16 @@ class Live:
                         # and event workers never share a mutable locator.
                         piece.side_anchor=loc.keyframe
             except Exception as exc:
-                if kind=="event":self.slots.release()
-                self.problem("判定异常，请复核 · "+type(exc).__name__)
+                if kind=="event":
+                    self.slots.release()
+                    self.health.add("decision_errors")
+                    self.warning="判定或事务失败，未计入，请复核 · "+type(exc).__name__
+                    piece.session.failed=True
+                    piece.interrupt()
+                    with self.lock:
+                        if self.piece is piece:self.change.fault()
+                    self.archives.put(("issue",piece,self.warning))
+                else:self.problem("判定异常，请复核 · "+type(exc).__name__)
             finally:
                 job=args=None
                 self.tasks.task_done()
@@ -555,6 +607,8 @@ class Live:
                     if "片段写入失败" in owner.issues:
                         self.warning="片段写入失败，请检查记录目录"
                 except Exception as exc:
+                    owner.session.failed=True
+                    self.health.add("archive_errors")
                     self.warning="复核更新失败 · "+type(exc).__name__
         while True:
             finish_clips()
@@ -564,11 +618,24 @@ class Live:
                 kind,piece,*args=job
                 if kind=="done":
                     finish_clips(drain=True)
-                    piece.set()
+                    session=args[0]
+                    try:
+                        if session:
+                            atomic(session.out/"health.json",json.dumps(self.metrics(),indent=2))
+                            session.finish()
+                    except Exception as exc:
+                        self.warning="班次写入失败，需恢复 · "+type(exc).__name__
+                    finally:
+                        try:
+                            if session:session.ledger.end_shift()
+                        finally:
+                            piece.set()
                     continue
                 if kind in ("open","close"):
                     at,images=args[-2:]
                     if kind=="close":
+                        if getattr(piece,"overloaded",False):
+                            piece.issues.add("队列积压，部分异常已合并，请复核原片")
                         piece.status=args[0]
                         piece.end=piece.session.stamp(at)
                     if images:
@@ -576,9 +643,10 @@ class Live:
                         stem="start" if kind=="open" else "end"
                         for view,img in images.items():
                             atomic(piece.out/(stem+"-"+view+".jpg"),cv.imencode(".jpg",img)[1].tobytes())
-                    piece.session.log(kind,at,number=piece.number,checked=sorted(piece.checked),status=piece.status)
+                    piece.session.log(kind,at,number=piece.number,round_id=piece.round_id,checked=sorted(piece.checked),status=piece.status)
                     piece.publish()
                 elif kind=="issue":
+                    piece.session.ledger.record("issue",args[0],piece.round_id)
                     piece.issues.add(args[0])
                     piece.publish()
                 elif kind=="gap":
@@ -594,6 +662,8 @@ class Live:
                             event["clipNote"]="编码积压，请复核原片"
                             piece.issues.add(event["clipNote"])
                             self.warning=event["clipNote"]
+                            self.health.add("clip_overload")
+                            piece.session.ledger.assets(event,"failed")
                             piece.publish()
                         else:
                             clips.append((piece,event,path,self.encoder.submit(pairs.encode,path)))
@@ -601,9 +671,19 @@ class Live:
                         self.persist(piece,*args)
                     images=pairs=None
             except Exception as exc:
+                self.health.add("archive_errors")
                 self.warning="证据处理异常，请检查记录目录 · "+type(exc).__name__
+                piece.session.failed=True
+                piece.issues.add(self.warning)
+                try:
+                    if kind=="event":
+                        piece.verify_event(args[0])
+                        piece.session.ledger.assets(args[0],"failed")
+                    piece.publish()
+                except Exception:
+                    self.health.add("export_errors")
             finally:
-                if job[0]=="event":self.slots.release()
+                if job[0]=="event":self.media.release()
                 job=args=None
                 self.archives.task_done()
 
@@ -613,31 +693,52 @@ class Live:
         else:evaluate_event(self.models,event,targets,buf,strong)
         return event,images,pairs
 
-    def process(self,piece,at,strong,suspended,buf,context):
+    def process(self,piece,at,strong,suspended,buf,context,action=None):
+        action=action or Action.new(piece)
+        if action.round_id!=piece.round_id:
+            raise ValueError("动作与轮次不匹配")
+        self.health.add("queue",action.submitted)
+        began=time.perf_counter()
         event,images,pairs=self.evaluate(piece,at,strong,suspended,buf,context)
-        # A completed model request may arrive after a fault while the old
-        # piece is still on screen. Retain its evidence without awarding credit.
-        if self.lamp_only and getattr(piece,"interrupted",False):
-            event.update(state="unknown",geometry="unknown",joint="",votes=0,
-                         reason="轮次中断，待复核")
+        self.health.add("vision",began)
         event["time"]=piece.session.stamp(at)
+        began=time.perf_counter()
+        good,order_info=piece.commit(event,action.event_id)
+        self.health.add("commit",began)
         key=event["geometry"]
-        good,order_info=piece.check_action(event)
-        # Only a compact decision record is on the critical path.
         piece.session.log("action",at,number=piece.number,checked=sorted(good),
+                          round_id=piece.round_id,event_id=action.event_id,
                           state=event["state"],point=event["joint"],reason=event["reason"],
                           strong_frames=event.get("strong_frames"),lamp_pulse=event.get("lamp_pulse"),
                           **order_info)
-        piece.decided=good
         with self.lock:
-            if self.piece is piece:
-                self.checked=good.copy()
+            if self.piece is piece and not piece.interrupted:
+                if self.lamp_only and len(good)==COUNT:
+                    self.change.complete()
+                if piece.session.log_error:
+                    self.warning="时间线写入失败，点位以数据库为准"
                 self.last_state=event["state"]
                 self.pulse_until=0
                 self.note=("待复核 · "+event["reason"] if event["state"]=="unknown" else
                            event["reason"] or key+(" 已确认过，不重复计数" if event["state"]=="repeat" else " 红灯与俯视确认" if self.lamp_only else " 双路确认"))
-                self.feedback.put((piece,event["state"]))
-        self.archives.put(("event",piece,event,images,pairs))
+                try:self.feedback.put_nowait((piece,event["state"]))
+                except queue.Full:self.health.add("suppressed_feedback")
+        if self.media.acquire(blocking=False):
+            try:
+                self.archives.put_nowait(("event",piece,event,images,pairs))
+            except queue.Full:
+                self.media.release()
+            else:
+                self.slots.release()
+                return
+        # No unbounded retention of raw frames. Preserve the committed decision
+        # and explicitly invalidate evidence rather than silently dropping it.
+        self.health.add("media_overload")
+        self.warning="留证积压，动作已记录，请复核原片"
+        event["clipNote"]=self.warning
+        piece.overloaded=True
+        piece.session.ledger.assets(event,"failed")
+        self.slots.release()
 
     def persist(self,piece,event,images,pairs):
         path=piece.screenshots(event,images)

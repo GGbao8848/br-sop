@@ -617,6 +617,8 @@ class App:
             btn(f,"红灯调试",lambda:show(self))
             from scene_panel import open_scene
             btn(f,"遮挡与空台",lambda:open_scene(self))
+            from station_health import show_health
+            btn(f,"运行监控",lambda:show_health(self))
         btn(f,"记录目录",lambda:os.startfile(self.out or HOME))
         self.choose=btn(f,"选择回放" if not self.replay else "切回相机",self.select_source)
         self.source=lab(f,"本机双路相机" if not self.replay else "离线回放 · "+self.replay.name,fg="#06695e")
@@ -679,7 +681,7 @@ class App:
 
     def show_points(self):
         with self.live.lock:
-            good=self.live.checked.copy()
+            good=set(self.live.checked)
             waiting,hold=self.live.change.waiting,self.live.change.hold
             frozen=len(good) if hold and LAMP_ONLY else None
             if frozen is not None:good.clear()
@@ -753,12 +755,17 @@ class App:
         threading.Thread(target=job,daemon=True).start()
 
     def load(self):
+        from field_events import recover_sessions
+        restored=recover_sessions(HOME)
         if LAMP_ONLY:
             self.models={"top":self.live.prepare_models()}
             label=self.live.detector_name
         else:
             self.models={v:Model(v) for v in VIEWS}
             label="模型"
+        if restored:
+            self.last_report=restored[-1]/"review.html"
+            label=f"已恢复 {len(restored)} 个中断班次，请复核 · "+label
         self.ui.put(("ready",f"{label} 已就绪 · {self.models['top'].device} · 默认 102 子码流，按开始后自动分轮"))
 
     def select_source(self):
@@ -854,6 +861,7 @@ class App:
             # block the camera threads or wait while holding the live lock.
             if LAMP_ONLY:
                 with self.live.slots:pass
+                with self.live.media:pass
         session.log("eof",self.live.last_at,frames=counts)
         self.ui.put(("eof","原片结束，正在归档"))
 

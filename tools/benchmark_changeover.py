@@ -38,7 +38,7 @@ def bench(path, empty, removals):
     for t in removals:
         pairs=[(TopChange(),TopChange(s)) for s in scenes]
         for pair in pairs:
-            for change in pair:change.waiting=False
+            for change in pair:change.loading(True); change.loaded()
         for at,img in frames(t-2,175):
             for j,(_,fn,_) in enumerate(cases):
                 frame=fn(img)
