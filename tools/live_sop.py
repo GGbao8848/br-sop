@@ -441,20 +441,28 @@ class Live:
                         at=arrival
             self.last_packet[v]=(arrival,pts,at)
             if self.lamp_only and not self.streams_ready(arrival):
+                if self.piece and len(self.last_packet)==2 and not self.change.hold:
+                    self._suspend(arrival)
+                    self.problem("双路失联，轮次存疑，请清空台面后重测")
                 self.collect_tails(flush=True)
                 self.change.reset_proof()
                 self.hits.clear()
                 self.pending.clear()
                 return
             if self.lamp_only and v=="side":self.change.images[v]=img
-            if self.change.table(v,at,img)=="removed":
+            transition=self.change.table(v,at,img)
+            if transition=="uncertain":
+                self._suspend(arrival)
+                self.problem("短暂空台，轮次存疑，请移走工件后重测")
+                return
+            if transition=="removed":
                 self.finish_piece("离台归档",arrival,self.change.images.copy())
                 self.piece=None
                 self.change.reset_proof()
                 self.clear(arrival)
                 self.note="上一轮已离台，等待下件放稳"
                 return
-            if not self.piece:return
+            if not self.piece or (self.lamp_only and self.change.hold):return
             buf=self.buffers[v]
             buf.append((at,pts,img,arrival,index))
             if self.lamp_only:
@@ -607,6 +615,11 @@ class Live:
 
     def process(self,piece,at,strong,suspended,buf,context):
         event,images,pairs=self.evaluate(piece,at,strong,suspended,buf,context)
+        # A completed model request may arrive after a fault while the old
+        # piece is still on screen. Retain its evidence without awarding credit.
+        if self.lamp_only and getattr(piece,"interrupted",False):
+            event.update(state="unknown",geometry="unknown",joint="",votes=0,
+                         reason="轮次中断，待复核")
         event["time"]=piece.session.stamp(at)
         key=event["geometry"]
         good,order_info=piece.check_action(event)

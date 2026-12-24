@@ -423,12 +423,24 @@ class Camera:
         if registered is not None:
             info=f"已配准 · {n} 内点"
         if tentative:info="局部遮挡 · 灰点仅供参考"
+        scene=getattr(self.live,"scene",None) if self.view=="top" else None
+        if scene is not None:
+            info+=" · 已学空台"
+            if visible:
+                for poly in scene.contours:
+                    cv.polylines(vis,[poly//2],True,(30,120,255),2)
+            if registered is not None:
+                blocked=[LABELS[i] for i,pt in enumerate(registered[:COUNT]) if scene.protected(pt)]
+                if blocked:info+=" · 遮挡 "+" ".join(blocked)
+        elif self.view=="top" and LAMP_ONLY:info+=" · 未学习空台（绿色台面）"
         if visible and registered is not None:
             pts=registered[0] if self.view=="side" else registered
             for k,pt in enumerate(pts):
                 x,y=np.rint(pt*.5).astype(int)
                 color=(70,216,255) if k<COUNT else (150,138,133)
                 if k<COUNT and self.live and LABELS[k] in self.live.checked:color=(105,240,73)
+                if scene is not None and k<COUNT and scene.protected(pt):color=(30,120,255)
+                if LAMP_ONLY and self.live.change.hold:color=(150,150,150)
                 if tentative:color=(185,185,185)
                 if self.view=="side":
                     base=tuple(np.rint(registered[1,k]*.5).astype(int))
@@ -525,6 +537,7 @@ class App:
             from lamp_demo import LampLive
             self.live=LampLive(point_order)
             from lamp_spot import load_settings
+            self.scene_path=HOME.parent/"top_scene.json"
             self.lamp_path=HOME.parent/"lamp_settings.json"
             try:
                 self.live.settings=load_settings(self.lamp_path)
@@ -602,6 +615,8 @@ class App:
         if LAMP_ONLY:
             from lamp_panel import show
             btn(f,"红灯调试",lambda:show(self))
+            from scene_panel import open_scene
+            btn(f,"遮挡与空台",lambda:open_scene(self))
         btn(f,"记录目录",lambda:os.startfile(self.out or HOME))
         self.choose=btn(f,"选择回放" if not self.replay else "切回相机",self.select_source)
         self.source=lab(f,"本机双路相机" if not self.replay else "离线回放 · "+self.replay.name,fg="#06695e")
@@ -666,6 +681,8 @@ class App:
         with self.live.lock:
             good=self.live.checked.copy()
             waiting,hold=self.live.change.waiting,self.live.change.hold
+            frozen=len(good) if hold and LAMP_ONLY else None
+            if frozen is not None:good.clear()
             number=self.live.number
             piece=self.live.piece
             expected=piece.next_target(good) if piece and self.live.session and not (waiting or hold) else None
@@ -676,16 +693,19 @@ class App:
         else:
             self.plan.draw(())
         title="等待上件" if waiting else f"第 {number} 轮"
-        self.total.config(text=f"{title}    已确认  {len(good)} / {COUNT}")
+        self.total.config(text=f"{title}    已确认  {len(good)} / {COUNT}" if frozen is None
+                          else f"{title}    暂停 · 保留 {frozen} / {COUNT}")
         warning=self.live.warning
-        if hold:warning="暂停确认 · 等待双路恢复，保留本轮"
+        if hold:warning="轮次存疑 · 请清空台面，归档后重测" if LAMP_ONLY else "暂停确认 · 等待双路恢复，保留本轮"
         if self.live.gap_count:warning=warning or f"本件有 {self.live.gap_count} 处时间跳变，需复核"
         if any(c.delay>.65 for c in self.cams.values()):
             warning=warning or "画面积压，注意录像完整性"
         note="已捕获动作，正在确认…" if time.monotonic()<self.live.pulse_until else last_note
+        if frozen is not None:note="请等待离台归档"
         self.outcome.config(text=(warning+"  ·  "+note if warning else note),fg="#a93529" if warning or wrong_order else "#365064")
         while not self.live.feedback.empty():
             part,state=self.live.feedback.get()
+            if hold:continue
             if part is self.live.piece and self.sound.get() and not self.replay:
                 if state=="hit":self.root.bell()
         for code,(cell,num,state) in zip(LABELS,self.tiles):
@@ -766,6 +786,14 @@ class App:
                 d={k:v.get().strip() if k!="pwd" else v.get() for k,v in self.inputs.items()}
                 if d["side"]==d["top"]:raise ValueError("两台相机须填写不同的地址")
                 urls={v:endpoint(d[v],d["channel"],d["user"],d["pwd"]) for v in VIEWS}
+            if LAMP_ONLY:
+                from top_scene import Scene
+                try:
+                    profile=Scene.load(self.scene_path)
+                except (ValueError,TypeError,OSError,KeyError,cv.error) as exc:
+                    raise ValueError("空台配置异常，请打开遮挡与空台重置") from exc
+                with self.live.lock:
+                    self.live.configure_scene(profile)
             self.connection_error=""
             self.save_after_connect=not self.replay and self.remember.get()
             self.stop=threading.Event()
@@ -784,7 +812,8 @@ class App:
             self.audit_view=None
             if LAMP_ONLY:
                 self.session.log("setup",self.start_time,detector=self.live.detector_name,count_mode=mode,point_order=self.live.point_order,
-                                 lamp_settings=vars(self.live.settings))
+                                 lamp_settings=vars(self.live.settings),learned_table=bool(profile),
+                                 exclusions=len(profile.polygons) if profile else 0)
             self.live.start(self.session)
             self.cams={v:Camera(v,urls[v],self.stop,self.ui,self.models.get(v)) for v in VIEWS}
             for v,c in self.cams.items():
@@ -909,7 +938,7 @@ class App:
             piece=self.live.piece
             if online<2 and not self.replay:self.msg.set("等待双路画面 · 信号中断会自动重连，保留当前进度")
             elif piece and LAMP_ONLY and (piece.point_order is not None or self.live.change.hold):
-                if self.live.change.hold:self.msg.set("暂停确认 · 等待双路恢复，保留本轮")
+                if self.live.change.hold:self.msg.set("暂停计点 · 旧记录已保留，请移走工件，等待空台确认后重新放件")
                 elif expected:self.msg.set(f"请测 {expected}　｜　跳号不计，轮到时请重新检测")
                 elif len(self.live.checked)==COUNT:self.msg.set("视觉点位已齐 · 不作放行判定")
             elif piece:

@@ -10,11 +10,22 @@ from live_sop import Changeover, ClipWindow, FRAME_PERIOD, Live, evidence, table
 
 
 class TopChange(Changeover):
+    def __init__(self, scene=None):
+        super().__init__()
+        self.scene=scene
+
+    def is_empty(self,img):
+        if self.scene is None:
+            return table_visible("top",img)
+        return self.scene.empty(img)
+
     def table(self,v,at,img):
         if v!="top" or self.waiting or at-self.last_sample.get(v,-1e9)<.09:return
         self.last_sample[v]=at
-        if not table_visible(v,img):
-            self.empty.clear()
+        if not self.is_empty(img):
+            previous=self.empty.pop(v,None)
+            if previous and previous[1]-previous[0]>=.24 and not self.hold:
+                return "uncertain"
             return
         self.ready.clear()
         start,last=self.empty.get(v,(at,at))
@@ -27,8 +38,8 @@ class TopChange(Changeover):
             return "removed"
 
     def pose(self,v,at,img,xy):
-        if v!="top" or not (self.waiting or self.hold):return
-        if xy is None or table_visible(v,img):
+        if v!="top" or not self.waiting or self.hold:return
+        if xy is None or self.is_empty(img):
             self.ready.clear()
             return
         pts=np.asarray(xy).reshape(-1,2)[:COUNT]
@@ -39,9 +50,8 @@ class TopChange(Changeover):
         self.ready[v]=(start,at,anchor)
         if at-start>=.4:
             self.images[v]=img
-            action="loaded" if self.waiting else "resumed"
-            self.waiting=self.hold=False
-            return action
+            self.waiting=False
+            return "loaded"
 
 
 TOOL_DIR = ROOT / "models" / "tool_detection"
@@ -117,7 +127,7 @@ def pick(points,boxes):
 _pose_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="top-pose")
 
 
-def decide(model,frames,event):
+def decide(model,frames,event,scene=None):
     # Only the centre image of this pulse can supply its geometry.
     pose = _pose_worker.submit(register, model.loc, "top", frames[4])
     boxes=[]
@@ -135,6 +145,10 @@ def decide(model,frames,event):
     i=pick(points,boxes)
     if i is None:return "俯视工具未停稳或点位有歧义"
     key=LABELS[i]
+    if i<COUNT and scene is not None and scene.protected(points[i]):
+        event.update(state="unknown", geometry="unknown", joint="", blocked_point=key,
+                     topmarks=[[key,*map(float,points[i]),False]])
+        return f"{key} 靠近固定遮挡，待复核，未计入"
     event.update(joint=key,votes=3,topmarks=[[key,*map(float,points[i]),True]])
     if i>=COUNT:
         event.update(state="other",geometry="other")
@@ -144,7 +158,22 @@ def decide(model,frames,event):
 
 
 class LampLive(Live):
-    change_type=TopChange
+    scene=None
+
+    def change_type(self):
+        return TopChange(self.scene)
+
+    def configure_scene(self,scene):
+        # Caller owns the ingest lock. No profile changes within a piece.
+        if self.session is not None and self.piece is not None:
+            raise ValueError("请先移走工件，等待本轮归档")
+        self.scene=self.change.scene=scene
+        self.change.reset_proof()
+        for model in (getattr(self,"preview_model",None), (self.models or {}).get("top")):
+            if model is not None:
+                for loc in (model.loc.fast,model.loc.full):
+                    loc.feature_mask=scene.masks.get(loc.width) if scene else None
+
     lamp_only=True
 
     settings=DEFAULT
@@ -166,6 +195,7 @@ class LampLive(Live):
         except RuntimeError as exc:
             raise ValueError(f"无法编译 {path.name}，请检查推理设备及模型兼容性") from exc
         self.detector_name = path.name
+        self.preview_model=preview
         return preview
 
     def clear(self,at):
@@ -232,6 +262,8 @@ class LampLive(Live):
         self.hits.clear()
 
     def _suspend(self,at):
+        if self.piece:
+            self.piece.interrupted=True
         self.hits.clear()
         self.pending.clear()
         self.debug_frame=None
@@ -288,5 +320,5 @@ class LampLive(Live):
             event["reason"]="两路到帧时间差过大"
         else:
             if self.models is None:self.prepare_models()
-            event["reason"]=decide(self.models["top"],top,event)
+            event["reason"]=decide(self.models["top"],top,event,self.scene)
         return event,images,pairs

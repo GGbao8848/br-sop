@@ -1,3 +1,4 @@
+import queue
 import threading
 import unittest
 from types import SimpleNamespace
@@ -59,7 +60,8 @@ class TopLampTests(unittest.TestCase):
             change.fault()
             self.assertTrue(change.hold)
             self.assertIsNone(change.pose("top", 4., metal, xy))
-            self.assertEqual(change.pose("top", 4.5, metal, xy), "resumed")
+            self.assertIsNone(change.pose("top", 4.5, metal, xy))
+            self.assertTrue(change.hold)
             for t in (5., 5.15, 5.3, 5.45, 6., 6.15, 6.3, 6.45, 6.6, 6.75):
                 self.assertIsNone(change.table("top", t, green))
             self.assertEqual(change.table("top", 6.92, green), "removed")
@@ -88,6 +90,8 @@ class TopLampTests(unittest.TestCase):
         live.clear(0.)
         live.checked = {"P01"}
         live.last_at, live.offsets = 1., {}
+        live.piece = SimpleNamespace()
+        live.tasks = queue.Queue()
         live.change = demo.TopChange()
         live.change.waiting = False
         live.last_packet = {"side": (0., 1, 0.)}
@@ -95,3 +99,4 @@ class TopLampTests(unittest.TestCase):
             live.feed("top", None, 1+i*.04, 1+i*40, i)
         self.assertEqual(live.checked, {"P01"})
         self.assertFalse(live.change.waiting)
+        self.assertTrue(live.change.hold)

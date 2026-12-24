@@ -12,7 +12,7 @@ from field_events import Session
 from live_sop import Live
 
 
-def benchmark(src, *, pace_writes=False, point_order=None, unordered=False, realtime=False):
+def benchmark(src, *, pace_writes=False, point_order=None, unordered=False, realtime=False, scene=None):
     frames, starts, displays, actions, writes = {}, {}, [], [], []
     replay, process, log = station.replay_frames, Live.process, Session.log
     start = None
@@ -57,6 +57,9 @@ def benchmark(src, *, pace_writes=False, point_order=None, unordered=False, real
         root = station.tk.Tk()
         root.attributes("-alpha", 0)
         app = station.App(root, src, True, point_order, unordered)
+        if scene is not None:
+            if not scene.is_file():raise ValueError("Missing scene profile")
+            app.scene_path=scene
         root.mainloop()
     if app.connection_error:raise RuntimeError(app.connection_error)
     if not writes or app.live.warning:
@@ -97,6 +100,7 @@ if __name__ == "__main__":
     parser.add_argument("--pace-writes", action="store_true", help="Wait if accelerated replay outruns encoders")
     order = parser.add_mutually_exclusive_group()
     order.add_argument("--unordered", action="store_true", help="Unordered lamp detection")
+    parser.add_argument("--scene",type=Path,help="Use a local lamp-demo top scene for replay only")
     parser.add_argument("--realtime", action="store_true", help="Pace input by source clocks; decode stalls can still delay replay")
     order.add_argument("--point-order", help="Comma-separated target order for --lamp-demo")
     args = parser.parse_args()
@@ -105,4 +109,4 @@ if __name__ == "__main__":
     station.LAMP_ONLY = args.lamp_demo
     live_sop.DEMO = args.demo or args.lamp_demo
     print(benchmark(args.recording.resolve(), pace_writes=args.pace_writes, point_order=args.point_order,
-                    unordered=args.unordered, realtime=args.realtime))
+                    unordered=args.unordered, realtime=args.realtime, scene=args.scene))

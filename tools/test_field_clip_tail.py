@@ -36,7 +36,7 @@ class ClipTailTests(unittest.TestCase):
         if self.live.session:
             self.assertTrue(self.live.stop().wait(5))
 
-    def identify(self, model, frames, event):
+    def identify(self, model, frames, event, scene=None):
         event.update(state="hit", joint="P01", geometry="P01")
         return ""
 
@@ -158,6 +158,31 @@ class ClipTailTests(unittest.TestCase):
         frames = self.saved[0]
         self.assertEqual([dict(zip(VIEWS,frames[i])) for i in (0,22,44)],
                          [dict(side=i,top=i+2) for i in (3,25,47)])
+
+    def test_fault_during_inference_retains_evidence_without_credit(self):
+        began = threading.Event()
+        release = threading.Event()
+
+        def late(*args):
+            began.set()
+            release.wait(3)
+            return self.identify(*args)
+
+        self.decide.side_effect = late
+        self.feed(0, 29)
+        self.live.pending.append((1., ([100, 100], 6), False))
+        self.feed(29, 30)
+        try:
+            self.assertTrue(began.wait(2))
+            self.live.fault("top", 1.2, "interruption")
+        finally:
+            release.set()
+            self.release.set()
+        self.assertTrue(self.live.stop().wait(5))
+        self.assertFalse(self.live.checked)
+        self.assertFalse(self.piece.checked)
+        self.assertEqual(self.piece.events[0]["state"], "unknown")
+        self.assertIn("topFile", self.piece.events[0])
 
     def test_gap_before_decision_discards_pending_candidate(self):
         self.feed(0, 28)

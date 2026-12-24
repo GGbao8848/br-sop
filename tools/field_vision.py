@@ -67,7 +67,7 @@ class Locator:
         width = self.width
         scale = width / 1440
         image = gray(frame, width)
-        key, desc = self.sift.detectAndCompute(image, None)
+        key, desc = self.sift.detectAndCompute(image, getattr(self,"feature_mask",None))
         options = []
         if desc is None or len(desc) < 2:
             return None
