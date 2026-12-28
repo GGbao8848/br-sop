@@ -31,37 +31,100 @@ class ScenePanel:
     def __init__(self,app):
         self.app=app
         self.win=w=tk.Toplevel(app.root)
-        w.title("俯视机位 · 固定遮挡与空台")
+        w.title("空台学习 · 俯视相机")
         self.width=min(960, (w.winfo_screenwidth()-64)//16*16,
-                       max(480, (w.winfo_screenheight()-260)//9*16))
-        ttk.Label(w,text="开始采集后清空台面。沿金属杆或板的外沿点击顶点，每个区域点一次「闭合」。"
-                  "\n橙色为遮挡，外扩 38 像素内的螺柱暂停计点。移机后请重新配置并学习空台。").pack(pady=6)
+                       max(480, (w.winfo_screenheight()-360)//9*16))
+        self.status=ttk.Label(w,font=("Microsoft YaHei UI",12,"bold"),wraplength=self.width-20)
+        self.status.pack(pady=(10,3))
+        ttk.Label(w,text="移走工件和工具，手离开画面。学习期间保持台面静止，完成后自动保存。",
+                  wraplength=self.width-20).pack(pady=(0,6))
         self.canvas=tk.Canvas(w,width=self.width,height=self.width*9//16,bg="#142537",highlightthickness=0)
         self.canvas.pack()
         self.canvas.bind("<Button-1>",self.add)
         self.pending=[]
         self.polys=[]
         self.busy=False
+        self.saved=False
         self.photo=None
         self.pool=ThreadPoolExecutor(max_workers=1)
         w.protocol("WM_DELETE_WINDOW",self.close)
-        self.note=tk.StringVar(value="等待俯视实时画面")
+        self.note=tk.StringVar()
         try:
             profile=Scene.load(app.scene_path)
             if profile:
-                self.polys=profile.polygons
-                self.note.set("已加载本机空台和遮挡配置")
+                self.polys=list(profile.polygons)
+                self.saved=True
         except (ValueError,OSError,KeyError,TypeError,cv.error):
-            self.note.set("配置损坏，请停班后重置")
+            self.note.set("配置损坏，请停班后删除旧配置")
+        self.edit=tk.BooleanVar(w,False)
+        self.toggle=ttk.Checkbutton(w,variable=self.edit,text="可选 · 标记固定遮挡（没有横杆或挡板可跳过）",command=self.refresh)
+        self.toggle.pack(pady=5)
+        self.drawer=ttk.Frame(w)
+        self.drawer.pack()
+        self.tools=ttk.Frame(self.drawer)
+        self.hint=ttk.Label(self.tools,wraplength=self.width-20)
+        self.hint.pack()
+        row=ttk.Frame(self.tools)
+        row.pack()
+        self.buttons=[]
+        for name,cmd in (("完成这个区域",self.finish),("撤销上一步",self.undo),("移除全部遮挡",self.clear)):
+            button=ttk.Button(row,text=name,command=cmd)
+            button.pack(side="left",padx=3)
+            self.buttons.append(button)
+        self.progress=ttk.Progressbar(w,maximum=9,length=self.width-30)
+        self.progress.pack(pady=5)
+        ttk.Label(w,textvariable=self.note,wraplength=self.width-15,foreground="#125c79").pack()
         row=ttk.Frame(w)
-        row.pack(pady=6)
-        for name,cmd in (("闭合",self.finish),("撤销",self.undo),("清空草稿",self.clear),
-                         ("学习空台并保存",self.learn),("停班重置",self.reset)):
-            ttk.Button(row,text=name,command=cmd).pack(side="left",padx=3)
-        ttk.Label(w,textvariable=self.note,wraplength=self.width-15).pack(pady=4)
+        row.pack(pady=8)
+        self.primary=ttk.Button(row,style="Main.TButton",command=self.learn)
+        self.primary.pack(side="left",padx=5)
+        self.done=ttk.Button(row,text="返回主界面",command=self.close)
+        self.done.pack(side="left",padx=5)
+        self.remove=ttk.Button(row,text="删除已保存配置",command=self.reset)
+        self.has_config=app.scene_path.exists()
         self.paint()
 
+    def blocked(self):
+        app=self.app
+        live=app.live
+        if app.replay:return "回放无法学习。请结束回放，在主界面点「切回相机」"
+        if app.mode=="就绪":return "请返回主界面点「开始」，保持台面空置"
+        if app.mode!="生产中" or not live.session:return "等待班次启动并连接两路相机"
+        if live.piece is not None or not live.change.waiting:
+            return "当前轮次未结束，请移走工件并等待归档"
+        if not self.latest() or not live.streams_ready(time.monotonic()):
+            return "等待俯视和侧视画面恢复稳定"
+        if live.tasks.unfinished_tasks:return "等待上一轮动作处理完成"
+        if self.pending:return "请先完成遮挡区域，或撤销已点的顶点"
+        return ""
+
+    def refresh(self):
+        reason=self.blocked()
+        n=len(self.pending)
+        if self.edit.get():
+            self.tools.pack()
+            self.hint.configure(text=f"沿遮挡物边缘点击至少 3 个顶点。已选 {n} 个，橙色区域及周边 38 像素暂停计点。")
+        else:self.tools.pack_forget()
+        def enable(button,ok):
+            button.configure(state="normal" if ok and not self.busy else "disabled")
+        enable(self.toggle,not n)
+        for b,ok in zip(self.buttons,(n>=3,n or self.polys,n or self.polys)):
+            enable(b,ok)
+        if self.app.mode=="就绪" and self.has_config:
+            self.remove.pack(side="left",padx=5)
+        else:self.remove.pack_forget()
+        enable(self.primary,not reason)
+        enable(self.done,True)
+        label="重新学习并保存" if self.saved else "确认台面已清空，开始学习"
+        self.primary.configure(text="学习中…" if self.busy else label)
+        title="正在学习，请保持台面静止" if self.busy else reason
+        if not title:
+            title="已保存空台 · 换台或移机后请重新学习" if self.saved else "相机已就绪 · 请确认画面中只有空台"
+        self.status.configure(text=title,foreground="#995400" if reason else "#096658")
+        self.toggle.configure(text=f"可选 · 标记固定遮挡（当前 {len(self.polys)} 个，无需遮挡可跳过）")
+
     def close(self):
+        if self.busy:return
         self.pool.shutdown(wait=False,cancel_futures=True)
         self.win.destroy()
 
@@ -74,6 +137,7 @@ class ScenePanel:
 
     def paint(self):
         pair=self.latest()
+        self.refresh()
         c=self.canvas
         c.delete("all")
         if pair:
@@ -90,13 +154,13 @@ class ScenePanel:
                 for x,y in zip(xy[::2],xy[1::2]):
                     c.create_oval(x-3,y-3,x+3,y+3,fill="#ffeb60")
         else:
-            c.create_text(self.width/2,100,text="请切回相机并开始采集，等待俯视新画面",fill="white")
+            c.create_text(self.width/2,100,text="暂无实时俯视画面",fill="white")
         self.win.after(120,self.paint)
 
     def add(self,event):
-        if self.busy or not self.latest():return
+        if self.busy or not self.edit.get() or not self.latest():return
         self.pending.append([int(event.x*1920/self.width),int(event.y*1920/self.width)])
-        self.note.set("草稿未保存，请闭合区域后学习空台")
+        self.note.set("遮挡未保存，请完成区域后学习空台")
 
     def finish(self):
         if self.busy:return
@@ -106,6 +170,7 @@ class ScenePanel:
             return
         self.polys.append(self.pending)
         self.pending=[]
+        self.note.set("区域已画好，点击学习按钮后才会保存")
 
     def undo(self):
         if not self.busy and (self.pending or self.polys):
@@ -115,7 +180,7 @@ class ScenePanel:
     def clear(self):
         if not self.busy:
             self.pending,self.polys=[],[]
-            self.note.set("已清空草稿，学习后才会生效")
+            self.note.set("已移除草稿中的遮挡，重新学习后才会生效")
 
     def reset(self):
         if self.busy or self.app.mode!="就绪":
@@ -126,20 +191,18 @@ class ScenePanel:
             except OSError as exc:
                 self.note.set(str(exc))
                 return
+            self.has_config=self.saved=False
             self.clear()
             self.note.set("已重置，下一班使用绿色台面判断")
 
     def learn(self):
         if self.busy:return
-        if self.pending:
-            self.note.set("请先闭合或撤销未完成的区域")
-            return
-        if not self.latest() or self.app.live.piece is not None:
-            self.note.set("请在相机采集、等待上件时学习，不能在检测中换配置")
-            return
-        if not messagebox.askyesno("空台学习","请确认工件、工具和人员均已离开台面。保持约两秒，保存到本机？",parent=self.win):
+        if self.blocked():
+            self.refresh()
             return
         self.busy=True
+        self.progress["value"]=0
+        self.refresh()
         self.session=self.app.live.session
         self.samples=[]
         self.frames=[]
@@ -161,8 +224,11 @@ class ScenePanel:
                     raise ValueError("采样不连续，请重新学习")
                 self.last=stamp
                 self.samples.append(sample(img))
+                self.progress["value"]=len(self.samples)
+                self.note.set(f"正在采集空台画面 {len(self.samples)} / 8")
                 if len(self.samples) in (1,8):self.frames.append(img)
                 if len(self.samples)==8:
+                    self.note.set("画面采集完成，正在检查是否有工件…")
                     self.future=self.pool.submit(validate_empty,self.polys,self.samples,self.frames)
             elif self.future.done():
                 scene=self.future.result()
@@ -178,10 +244,16 @@ class ScenePanel:
                     live.configure_scene(scene)
                     live.origin=max(live.origin,stamp)
                     live.session.log("scene",stamp,exclusions=len(scene.polygons))
-                self.note.set(f"空台已学习，{len(scene.polygons)} 个遮挡区已生效")
+                self.has_config=self.saved=True
+                self.progress["value"]=9
+                self.edit.set(False)
+                self.note.set(f"已保存并生效 · {len(scene.polygons)} 个遮挡区。可以返回主界面放入工件。")
                 self.busy=False
+                self.refresh()
                 return
             self.win.after(150,self.step)
         except (OSError,ValueError,cv.error,RuntimeError) as exc:
-            self.note.set(str(exc))
+            self.note.set(f"学习失败 · {exc}。请排除问题后重试")
+            self.progress["value"]=0
             self.busy=False
+            self.refresh()

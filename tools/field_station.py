@@ -621,7 +621,7 @@ class App:
             from lamp_panel import show
             btn(f,"红灯调试",lambda:show(self))
             from scene_panel import open_scene
-            btn(f,"遮挡与空台",lambda:open_scene(self))
+            btn(f,"空台学习",lambda:open_scene(self))
             from station_health import show_health
             btn(f,"运行监控",lambda:show_health(self))
         btn(f,"记录目录",lambda:os.startfile(self.out or HOME))
@@ -803,7 +803,7 @@ class App:
                 try:
                     profile=Scene.load(self.scene_path)
                 except (ValueError,TypeError,OSError,KeyError,cv.error) as exc:
-                    raise ValueError("空台配置异常，请打开遮挡与空台重置") from exc
+                    raise ValueError("空台配置异常，请打开空台学习重置") from exc
                 with self.live.lock:
                     self.live.configure_scene(profile)
             self.connection_error=""
