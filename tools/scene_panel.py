@@ -57,8 +57,12 @@ class ScenePanel:
         except (ValueError,OSError,KeyError,TypeError,cv.error):
             self.note.set("配置损坏，请停班后删除旧配置")
         self.edit=tk.BooleanVar(w,False)
-        self.toggle=ttk.Checkbutton(w,variable=self.edit,text="可选 · 标记固定遮挡（没有横杆或挡板可跳过）",command=self.refresh)
-        self.toggle.pack(pady=5)
+        options=ttk.Frame(w)
+        options.pack(pady=5)
+        self.guide=None
+        self.toggle=ttk.Checkbutton(options,variable=self.edit,text="可选 · 标记固定遮挡（没有横杆或挡板可跳过）",command=self.refresh)
+        self.toggle.pack(side="left")
+        ttk.Button(options,text="▶ 看画法示范",command=self.show_guide).pack(side="left",padx=6)
         self.drawer=ttk.Frame(w)
         self.drawer.pack()
         self.tools=ttk.Frame(self.drawer)
@@ -84,6 +88,14 @@ class ScenePanel:
         self.has_config=app.scene_path.exists()
         self.paint()
 
+    def show_guide(self):
+        from scene_guide import MaskGuide
+        if self.guide and self.guide.win.winfo_exists():
+            self.guide.win.lift()
+            self.guide.restart()
+        else:
+            self.guide=MaskGuide(self.win)
+
     def blocked(self):
         app=self.app
         live=app.live
@@ -103,7 +115,7 @@ class ScenePanel:
         n=len(self.pending)
         if self.edit.get():
             self.tools.pack()
-            self.hint.configure(text=f"沿遮挡物边缘点击至少 3 个顶点。已选 {n} 个，橙色区域及周边 38 像素暂停计点。")
+            self.hint.configure(text=f"沿边依次单击，矩形点 4 个角。已选 {n} 点。橙色区域及周边 38 像素暂停计点。")
         else:self.tools.pack_forget()
         def enable(button,ok):
             button.configure(state="normal" if ok and not self.busy else "disabled")
