@@ -16,3 +16,19 @@ class ShortToolTests(unittest.TestCase):
         self.assertIsNone(short_diagonal_point(pts+50,boxes,frames))
         frames[4][:] = 0
         self.assertIsNone(short_diagonal_point(pts,boxes,frames))
+
+    def test_horizontal_grip_requires_display_direction(self):
+        frames = [None]*9
+        boxes = [[8,230,172,333]]*3
+        points = np.float32([[199,320],[268,320]])
+        for index in (1,4,7):
+            frame = np.zeros((360,320,3),np.uint8)
+            frame[286:291,114:119,2] = 255
+            frame[292:306,130:146] = (245,210,150)
+            frames[index] = frame
+        self.assertEqual(short_diagonal_point(points,boxes,frames),0)
+        self.assertIsNone(short_diagonal_point(points+40,boxes,frames))
+        frames[4][292:306,130:146] = 0
+        self.assertIsNone(short_diagonal_point(points,boxes,frames))
+        frames[4][292:306,80:96] = (245,210,150)
+        self.assertIsNone(short_diagonal_point(points,boxes,frames))

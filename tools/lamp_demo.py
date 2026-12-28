@@ -138,15 +138,31 @@ def short_diagonal_point(points,boxes,frames):
     ends=[]
     for box,index in zip(boxes,(1,4,7)):
         x,y,u,v=map(int,box)
-        if not (0<=x<u<260 and 0<=y<v<=1080 and 55<=u-x<=100 and 60<=v-y<=100):
+        if not (0<=x<u<260 and 0<=y<v<=1080 and 55<=u-x<=210 and 60<=v-y<=145):
             return None
         patch=frames[index][y:v,x:u].astype(np.int16)
         b,g,r=patch.transpose(2,0,1)
         ys,xs=np.where((r>155)&(r-np.maximum(b,g)>65))
         if not 5<=len(xs)<=90:return None
         lx,ly=np.median(xs)+x,np.median(ys)+y
-        if not (x<lx<u and y<ly<(v+y)/2):return None
-        ends.append([u+24,v])
+        if u-x<=100 and v-y<=100:
+            if not (x<lx<u and y<ly<(v+y)/2):return None
+            ends.append([u+24,v])
+            continue
+        # A horizontal grip includes the handle but cuts off the shaft.
+        # Measure direction from the red LED to the blue-white LCD. The
+        # LED sits off-axis by ~10 degrees on this calibrated tool.
+        yy,xx=np.indices(b.shape)
+        dx,dy=xx+x-lx,yy+y-ly
+        lcd=(b>175)&(g>135)&(b-r>15)&(dx>2)&(dx*dx+dy*dy<45**2)
+        if not 50<=np.count_nonzero(lcd)<=1300:return None
+        vx,vy=np.median(dx[lcd]),np.median(dy[lcd])
+        length=np.hypot(vx,vy)
+        if not (12<=length<=40 and vx>0 and 0<vy<2*vx):return None
+        direction=np.array([.985*vx+.174*vy,.985*vy-.174*vx])/length
+        tip=np.array([lx,ly])+89*direction
+        if not (u-8<=tip[0]<=u+55 and y<tip[1]<=v+30):return None
+        ends.append(tip)
     i=vote(points,np.array(ends))
     if i is None or np.max(np.linalg.norm(np.array(ends)-points[i],axis=1))>20:return None
     return i
