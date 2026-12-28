@@ -118,7 +118,10 @@ def contact(box):
 
 
 def pick(points,boxes):
-    ends=np.array([contact(b) for b in boxes])
+    return vote(points,np.array([contact(b) for b in boxes]))
+
+
+def vote(points,ends):
     if np.max(np.linalg.norm(ends-ends.mean(axis=0),axis=1))>12:return None
     # Include all exclusion points in the same vote.
     distances=np.linalg.norm(ends[:,None,:]-points[None,:,:],axis=2)
@@ -126,6 +129,26 @@ def pick(points,boxes):
     i=int(nearest[0,0])
     if not np.all(nearest[:,0]==i) or distances[:,i].max()>38:return None
     if len(points)>1 and (np.sort(distances,axis=1)[:,1]-distances[:,i]).min()<8:return None
+    return i
+
+
+def short_diagonal_point(points,boxes,frames):
+    # A short, left-edge diagonal tool box can stop at the handle.
+    # Require the overhead LED on all three frames and a unique endpoint.
+    ends=[]
+    for box,index in zip(boxes,(1,4,7)):
+        x,y,u,v=map(int,box)
+        if not (0<=x<u<260 and 0<=y<v<=1080 and 55<=u-x<=100 and 60<=v-y<=100):
+            return None
+        patch=frames[index][y:v,x:u].astype(np.int16)
+        b,g,r=patch.transpose(2,0,1)
+        ys,xs=np.where((r>155)&(r-np.maximum(b,g)>65))
+        if not 5<=len(xs)<=90:return None
+        lx,ly=np.median(xs)+x,np.median(ys)+y
+        if not (x<lx<u and y<ly<(v+y)/2):return None
+        ends.append([u+24,v])
+    i=vote(points,np.array(ends))
+    if i is None or np.max(np.linalg.norm(np.array(ends)-points[i],axis=1))>20:return None
     return i
 
 
@@ -148,6 +171,9 @@ def decide(model,frames,event,scene=None):
     if points is None:return "俯视配准不足"
     event["top_inliers"]=int(n)
     i=pick(points,boxes)
+    if i is None and getattr(model.loc,"short_diagonal",False) is True:
+        i=short_diagonal_point(points,boxes,frames)
+        if i is not None:event["tip_source"]="overhead_led_diagonal"
     if i is None:return "俯视工具未停稳或点位有歧义"
     key=LABELS[i]
     if i<COUNT and scene is not None and scene.protected(points[i]):

@@ -11,6 +11,7 @@ class CameraProfile:
     def __init__(self, path):
         self.refs = {}
         with np.load(path, allow_pickle=False) as data:
+            self.short_diagonal = bool(data.get("short_diagonal", False))
             def points(key, count, w, h):
                 a = np.asarray(data[key], dtype=np.float32)
                 if a.shape != (count, 2) or not ((a >= 0) & (a < [w, h])).all():

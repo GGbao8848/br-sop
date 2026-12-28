@@ -419,6 +419,7 @@ class TopLocator:
             locator.refs = {"B_top": locator.refs["B_top"]}
             if profile:
                 locator.refs["site_top"] = profile.refs[locator.width]
+        self.short_diagonal = bool(profile and profile.short_diagonal)
         self.allowed_templates = tuple(self.full.refs)
 
     def locate(self, frame):
