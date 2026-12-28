@@ -96,6 +96,10 @@ def show(app):
         else:
             img=frame[1]
             vis=cv.resize(img,(480,270))
+            from camera_profile import current
+            if current():
+                for x,y,r,b in current().zones:
+                    cv.rectangle(vis,(x//4,y//4),(r//4,b//4),(0,150,255),1)
             preview={}
             pos=lamp(img,cfg,preview)
             if preview["box"]:

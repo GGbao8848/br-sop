@@ -286,6 +286,7 @@ class Live:
         self.lock=threading.Lock()
         self.inputs=Lane(20)
         self.tasks=Lane(48)
+        self.offline_replay = False
         self.archives=Lane(12)
         self.feedback=Lane(32)
         self.health=Health()
@@ -599,8 +600,8 @@ class Live:
     def archive_worker(self):
         # Only this worker mutates the reports, even when a clip finishes after removal.
         clips=deque()
-        def finish_clips(drain=False):
-            while clips and (drain or clips[0][-1].done()):
+        def finish_clips(drain=False, need_slot=False):
+            while clips and (drain or (need_slot and len(clips)>=3) or clips[0][-1].done()):
                 owner,event,path,future=clips.popleft()
                 try:
                     owner.complete_clip(event,path,future)
@@ -658,6 +659,8 @@ class Live:
                     if isinstance(pairs,ClipWindow):
                         path=piece.screenshots(event,images)
                         piece.save(event)
+                        # Only file replay can wait for a clip slot without losing camera frames.
+                        finish_clips(need_slot=self.offline_replay)
                         if len(clips)>=3:
                             event["clipNote"]="编码积压，请复核原片"
                             piece.issues.add(event["clipNote"])

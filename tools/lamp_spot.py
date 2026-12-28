@@ -1,6 +1,7 @@
 """Lamp detection in a normalized 960x540 sampling grid."""
 from dataclasses import dataclass, asdict
 import json
+from camera_profile import current
 
 import cv2 as cv
 import numpy as np
@@ -70,6 +71,14 @@ def lamp(frame, cfg=DEFAULT, info=None):
     boxes = cv.findContours(mask,cv.RETR_EXTERNAL,cv.CHAIN_APPROX_SIMPLE)[0]
     if info is not None:
         info.update(reason="未找到符合亮度和色差的红点", box=None, red=0, area=0)
+    profile = current()
+    if profile:
+        def allowed(contour):
+            x,y,w,h = cv.boundingRect(contour)
+            x,y = 2*(x+x0),2*(y+y0)
+            return not any(x < right and x+2*w > left and y < bottom and y+2*h > top
+                           for left,top,right,bottom in profile.zones)
+        boxes = [c for c in boxes if allowed(c)]
     if len(boxes)>160:
         if info is not None:info["reason"]="红色干扰过多，请缩小区域"
         return None

@@ -537,8 +537,13 @@ class App:
             from lamp_demo import LampLive
             self.live=LampLive(point_order)
             from lamp_spot import load_settings
-            self.scene_path=HOME.parent/"top_scene.json"
-            self.lamp_path=HOME.parent/"lamp_settings.json"
+            from camera_profile import current
+            self.site_camera = current() is not None
+            prefix = "site_" if self.site_camera else ""
+            if prefix:
+                root.title(root.title()+" · 新机位")
+            self.scene_path=HOME.parent/(prefix+"top_scene.json")
+            self.lamp_path=HOME.parent/(prefix+"lamp_settings.json")
             try:
                 self.live.settings=load_settings(self.lamp_path)
             except (OSError,ValueError,TypeError):
@@ -820,7 +825,9 @@ class App:
             if LAMP_ONLY:
                 self.session.log("setup",self.start_time,detector=self.live.detector_name,count_mode=mode,point_order=self.live.point_order,
                                  lamp_settings=vars(self.live.settings),learned_table=bool(profile),
+                                 camera_profile="site" if self.site_camera else "default",
                                  exclusions=len(profile.polygons) if profile else 0)
+            self.live.offline_replay = bool(self.replay)
             self.live.start(self.session)
             self.cams={v:Camera(v,urls[v],self.stop,self.ui,self.models.get(v)) for v in VIEWS}
             for v,c in self.cams.items():

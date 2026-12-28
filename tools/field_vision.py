@@ -370,14 +370,22 @@ def panel(img,bb,anchors,ids,side):
 
 
 class TopLocator:
-    """Match both orientations afresh, including when recovering from occlusion."""
+    """Match current pixels against the selected camera calibration."""
+    accepted_template = "B_top"
+
     def __init__(self, folder):
         self.fast = Locator(folder, width=960)
         self.full = Locator(folder)
+        from camera_profile import current
+        profile = current()
+        if profile:
+            self.accepted_template = "site_top"
+            for locator in (self.fast, self.full):
+                locator.refs = {"site_top": profile.refs[locator.width]}
 
     def locate(self, frame):
         result = self.fast.locate(frame)
-        if (result and result["template"] == "B_top" and result["inliers"] >= 60
+        if (result and result["template"] == self.accepted_template and result["inliers"] >= 60
                 and result["median_inlier_px"] <= 2.5 * frame.shape[1] / 1920):
             return result
         return self.full.locate(frame)

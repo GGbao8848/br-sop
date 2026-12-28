@@ -7,7 +7,7 @@ from tkinter import messagebox, ttk
 import cv2 as cv
 
 from field_events import atomic
-from field_vision import CAL, Locator
+from field_vision import CAL, TopLocator
 from top_scene import Scene, sample
 
 
@@ -21,7 +21,7 @@ def open_scene(app):
 
 def validate_empty(polygons, samples, frames):
     scene=Scene.learn(polygons,samples)
-    locator=Locator(CAL)
+    locator=TopLocator(CAL)
     if any(locator.locate(img) is not None for img in frames):
         raise ValueError("检测到工件，请先移走工件")
     return scene
