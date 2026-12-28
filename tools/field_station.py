@@ -545,6 +545,10 @@ class App:
                 root.title(root.title()+" · 新机位")
             self.scene_path=HOME.parent/(prefix+"top_scene.json")
             self.lamp_path=HOME.parent/(prefix+"lamp_settings.json")
+            if self.site_camera and current().short_diagonal:
+                self.scene_path=HOME.parent/"bench102_scene.json"
+                self.lamp_path=HOME.parent/"bench102_lamp.json"
+                root.title(root.title()+" · 102 角度复测")
             try:
                 self.live.settings=load_settings(self.lamp_path)
             except (OSError,ValueError,TypeError):

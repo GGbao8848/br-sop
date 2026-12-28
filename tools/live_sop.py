@@ -726,9 +726,11 @@ class Live:
                            event["reason"] or key+(" 已确认过，不重复计数" if event["state"]=="repeat" else " 红灯与俯视确认" if self.lamp_only else " 双路确认"))
                 try:self.feedback.put_nowait((piece,event["state"]))
                 except queue.Full:self.health.add("suppressed_feedback")
-        if self.media.acquire(blocking=False):
+        # File input can wait without losing live frames. Reserve the slot
+        # here, not only in the producer which races queued decisions.
+        if self.media.acquire(blocking=self.offline_replay):
             try:
-                self.archives.put_nowait(("event",piece,event,images,pairs))
+                self.archives.put(("event",piece,event,images,pairs),block=self.offline_replay)
             except queue.Full:
                 self.media.release()
             else:

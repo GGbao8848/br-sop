@@ -149,6 +149,25 @@ os._exit(23)
         phase.removed()
         self.assertTrue(phase.waiting)
 
+    def test_replay_waits_for_media_and_preserves_evidence(self):
+        import threading
+        live,piece=self.live_piece()
+        live.offline_replay=True
+        for _ in range(3):
+            self.assertTrue(live.media.acquire(blocking=False))
+        persisted=threading.Event()
+        with patch.object(live,"evaluate",return_value=(hit(),{},[])), \
+             patch.object(live,"persist",side_effect=lambda *args:persisted.set()):
+            live.slots.acquire()
+            live.enqueue_event(1.,None,False,{},None)
+            try:
+                live.feedback.get(timeout=5)
+                self.assertFalse(persisted.is_set())
+            finally:
+                for _ in range(3):live.media.release()
+            self.assertTrue(persisted.wait(5))
+        self.assertNotIn("media_overload",live.metrics()["counts"])
+
     def test_saturated_media_lane_does_not_take_inference_permits(self):
         live,piece=self.live_piece()
         for _ in range(3):

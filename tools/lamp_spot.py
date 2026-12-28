@@ -113,7 +113,9 @@ def lamp(frame, cfg=DEFAULT, info=None, background=None):
                 reason="红色色相或面积不足"
             elif area>18 and (g[roi].astype(np.int16)-b[roi])[mask[roi]>0].mean()>18:
                 reason="偏橙色反光"
-            elif sat < cfg.contrast+37 and (g[roi].astype(np.int16)-b[roi])[mask[roi]>0].mean()>0:
+            elif (sat < cfg.contrast+37 and (g[roi].astype(np.int16)-b[roi])[mask[roi]>0].mean()>0
+                  and not (getattr(profile,"short_diagonal",False) and 3<=area<=10
+                           and bright>=245 and sat>=cfg.contrast+28)):
                 reason="弱色差反光"
             elif np.mean((hue>=16)&(hue<=37)&(s>100)&(val>120))>.24:
                 reason="周围黄橙色反光"

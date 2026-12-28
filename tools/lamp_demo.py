@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import time
 import numpy as np
+import cv2 as cv
 
 from station_runtime import Lifecycle
 from lamp_spot import lamp, DEFAULT
@@ -132,6 +133,56 @@ def vote(points,ends):
     return i
 
 
+def display_axis_point(points, boxes, frames):
+    """Use the screen's long axis when the metal tip extends past the box."""
+    boxes = np.asarray(boxes, dtype=float)
+    x,y,u,v = map(int, boxes[1])
+    if not (0 <= x < u < 260 and 0 <= y < v <= 1080
+            and 105 <= u-x <= 210 and 60 <= v-y <= 145):
+        return None
+    # The LED can be shorter than the 7-frame pose window. Check tool
+    # stability across that full interval, then measure the three lit frames.
+    if np.ptp(boxes[:,2:], axis=0).max() > 18:
+        return None
+    # Compression and independent device clocks can shift the pulse one
+    # frame. Require a consecutive triple including its centre.
+    for start in (3,2,4):
+        index = display_vote(points, frames[start:start+3], (x,y,u,v))
+        if index is not None:return index
+    return None
+
+
+def display_vote(points, frames, rect):
+    x,y,u,v=rect
+    ends=[]
+    for frame in frames:
+        if frame is None:return None
+        b,g,r=frame[y:v,x:u].astype(np.int16).transpose(2,0,1)
+        yy,xx=np.indices(r.shape)
+        red=(r>125)&(r-np.maximum(b,g)>45)&(g-b<40)&(xx>u-x-86)
+        sy,sx=np.where(red)
+        if not 5<=len(sx)<=90:return None
+        dx,dy=xx-np.median(sx),yy-np.median(sy)
+        lcd=(b>155)&(g>105)&(b-r>16)&(dx>3)&(dx*dx+dy*dy<45**2)
+        contours=cv.findContours(lcd.astype(np.uint8),cv.RETR_EXTERNAL,cv.CHAIN_APPROX_SIMPLE)[0]
+        if not contours:return None
+        shape=max(contours,key=cv.contourArea)
+        mask=cv.drawContours(np.zeros_like(b,dtype=np.uint8),[shape],0,1,-1)
+        pixels=np.column_stack(np.where(mask)[::-1])
+        if not 140<=len(pixels)<=850:return None
+        vals,axes=np.linalg.eigh(np.cov(pixels.T))
+        if vals[0]<2 or not 1.7<=vals[1]/vals[0]<=12:return None
+        direction=axes[:,-1]*np.sign(axes[0,-1])
+        if direction[0]<.55 or direction[1]<0:return None
+        tip=pixels.mean(axis=0)+[x,y]+61*direction
+        if not (u-8<=tip[0]<=u+55 and y<tip[1]<=v+30):return None
+        ends.append(tip)
+    ends=np.asarray(ends)
+    i=vote(points,ends)
+    if i is None or np.linalg.norm(ends-points[i],axis=1).max()>20:return None
+    return i
+
+
 def short_diagonal_point(points,boxes,frames):
     # A short, left-edge diagonal tool box can stop at the handle.
     # Require the overhead LED on all three frames and a unique endpoint.
@@ -190,6 +241,9 @@ def decide(model,frames,event,scene=None):
     if i is None and getattr(model.loc,"short_diagonal",False) is True:
         i=short_diagonal_point(points,boxes,frames)
         if i is not None:event["tip_source"]="overhead_led_diagonal"
+        else:
+            i=display_axis_point(points,boxes,frames)
+            if i is not None:event["tip_source"]="overhead_display_axis"
     if i is None:return "俯视工具未停稳或点位有歧义"
     key=LABELS[i]
     if i<COUNT and scene is not None and scene.protected(points[i]):
@@ -272,7 +326,15 @@ class LampLive(Live):
         background=getattr(self.scene,"lamp_background",None)
         pos=lamp(img,cfg,info) if background is None else lamp(img,cfg,info,background)
         self.lamp_preview=(arrival,pos)
-        if self.hits and at-self.hits[-1][0]>cfg.gap/1000:self.queue_light()
+        if self.hits and at-self.hits[-1][0]>cfg.gap/1000:
+            # Two compression dropouts at 25 fps can break one stationary
+            # flash. Bridge them only for the calibrated 102 profile.
+            from camera_profile import current
+            profile=current()
+            dt=at-self.hits[-1][0]
+            if not (profile and profile.short_diagonal and cfg.gap==100 and dt<=.13
+                    and pos is not None and np.linalg.norm(np.subtract(pos,self.hits[-1][1]))<cfg.jitter):
+                self.queue_light()
         if pos is not None:
             # A distant reflection must not merge with the next real pulse.
             if self.last_pos is not None and np.linalg.norm(np.subtract(pos,self.last_pos))>max(32,3*cfg.jitter):
