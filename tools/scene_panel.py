@@ -8,6 +8,7 @@ import cv2 as cv
 
 from field_events import atomic
 from field_vision import CAL, TopLocator
+import lamp_background
 from top_scene import Scene, sample
 
 
@@ -19,11 +20,12 @@ def open_scene(app):
     app.scene_panel=ScenePanel(app)
 
 
-def validate_empty(polygons, samples, frames):
+def validate_empty(polygons, samples, frames, side_samples):
     scene=Scene.learn(polygons,samples)
     locator=TopLocator(CAL)
     if any(locator.locate(img) is not None for img in frames):
         raise ValueError("检测到工件，请先移走工件")
+    scene.lamp_background=lamp_background.learn(side_samples)
     return scene
 
 
@@ -36,7 +38,7 @@ class ScenePanel:
                        max(480, (w.winfo_screenheight()-360)//9*16))
         self.status=ttk.Label(w,font=("Microsoft YaHei UI",12,"bold"),wraplength=self.width-20)
         self.status.pack(pady=(10,3))
-        ttk.Label(w,text="移走工件和工具，手离开画面。学习期间保持台面静止，完成后自动保存。",
+        ttk.Label(w,text="移走工件和工具，关闭工具灯，手离开画面。学习期间保持台面静止，完成后自动保存。",
                   wraplength=self.width-20).pack(pady=(0,6))
         self.canvas=tk.Canvas(w,width=self.width,height=self.width*9//16,bg="#142537",highlightthickness=0)
         self.canvas.pack()
@@ -216,6 +218,8 @@ class ScenePanel:
         self.progress["value"]=0
         self.refresh()
         self.session=self.app.live.session
+        self.side_samples=[]
+        self.side_last=0
         self.samples=[]
         self.frames=[]
         self.future=None
@@ -234,14 +238,20 @@ class ScenePanel:
             if self.future is None:
                 if self.last and not 0<stamp-self.last<.4:
                     raise ValueError("采样不连续，请重新学习")
+                side=self.app.cams.get("side")
+                latest=side.latest if side else None
+                if not latest or abs(latest[1]-stamp)>.35 or latest[1]<=self.side_last:
+                    raise ValueError("侧视画面未更新，请检查连接")
+                self.side_last=latest[1]
+                self.side_samples.append(lamp_background.observe(latest[0]))
                 self.last=stamp
                 self.samples.append(sample(img))
                 self.progress["value"]=len(self.samples)
-                self.note.set(f"正在采集空台画面 {len(self.samples)} / 8")
+                self.note.set(f"正在采集空台和侧视红色背景 {len(self.samples)} / 8")
                 if len(self.samples) in (1,8):self.frames.append(img)
                 if len(self.samples)==8:
                     self.note.set("画面采集完成，正在检查是否有工件…")
-                    self.future=self.pool.submit(validate_empty,self.polys,self.samples,self.frames)
+                    self.future=self.pool.submit(validate_empty,self.polys,self.samples,self.frames,self.side_samples)
             elif self.future.done():
                 scene=self.future.result()
                 if not scene.empty(img):
@@ -259,7 +269,7 @@ class ScenePanel:
                 self.has_config=self.saved=True
                 self.progress["value"]=9
                 self.edit.set(False)
-                self.note.set(f"已保存并生效 · {len(scene.polygons)} 个遮挡区。可以返回主界面放入工件。")
+                self.note.set(f"空台与红色背景已生效 · {len(scene.polygons)} 个遮挡区。可以返回主界面放入工件。")
                 self.busy=False
                 self.refresh()
                 return

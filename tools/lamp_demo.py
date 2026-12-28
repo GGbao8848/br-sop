@@ -177,6 +177,7 @@ class LampLive(Live):
         for model in (getattr(self,"preview_model",None), (self.models or {}).get("top")):
             if model is not None:
                 for loc in (model.loc.fast,model.loc.full):
+                    loc.session_ref=None
                     loc.feature_mask=scene.masks.get(loc.width) if scene else None
 
     lamp_only=True
@@ -226,7 +227,8 @@ class LampLive(Live):
     def read_lamp(self,img,at,arrival):
         cfg=self.settings
         info={} if self.debug else None
-        pos=lamp(img,cfg,info)
+        background=getattr(self.scene,"lamp_background",None)
+        pos=lamp(img,cfg,info) if background is None else lamp(img,cfg,info,background)
         self.lamp_preview=(arrival,pos)
         if self.hits and at-self.hits[-1][0]>cfg.gap/1000:self.queue_light()
         if pos is not None:

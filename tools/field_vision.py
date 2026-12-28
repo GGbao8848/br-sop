@@ -46,6 +46,15 @@ def gray(frame, width=1440):
     return cv.resize(cv.cvtColor(frame, cv.COLOR_BGR2GRAY), (width, width * 9 // 16), interpolation=cv.INTER_AREA)
 
 
+def valid_axes(dx, dy):
+    # Rotation is free, reflections, extreme foreshortening and shear are not.
+    axes = np.column_stack((dx,dy))
+    if not np.isfinite(axes).all() or np.linalg.det(axes) <= 0:
+        return False
+    major, minor = np.linalg.svd(axes, compute_uv=False)
+    return 55 < minor and major < 145 and major < 1.45 * minor
+
+
 class Locator:
     def __init__(self, folder, config=None, *, width=1440):
         self.width = width
@@ -71,7 +80,14 @@ class Locator:
         options = []
         if desc is None or len(desc) < 2:
             return None
-        for name, (config, ref_key, ref_desc) in self.refs.items():
+        # A session reference only contains descriptors matched to original
+        # calibrated keypoints. Never train it from its own results.
+        anchor = getattr(self, "session_ref", None)
+        references = list(self.refs.items())
+        if anchor is not None:
+            references.insert(0, anchor)
+        candidates = {}
+        for index, (name, (config, ref_key, ref_desc)) in enumerate(references):
             matches = [m for m, n in self.bf.knnMatch(ref_desc, desc, k=2)
                        if m.distance < 0.72 * n.distance]
             if len(matches) < 24:
@@ -84,28 +100,44 @@ class Locator:
             use = inliers.ravel().astype(bool)
             err = np.linalg.norm(project(a[use], H) - b[use], axis=1)
             coverage = cv.contourArea(cv.convexHull(a[use])) / image.size
-            # Reject the other template matching through a 180 degree rotation.
+            # Only the trusted overhead bank can rotate freely.
             p, q, r = project(np.float32([[720, 405], [820, 405], [720, 505]]) * scale, H)
             q, r = p + (q-p)/scale, p + (r-p)/scale
-            if not (55 < (q-p)[0] < 140 and 55 < (r-p)[1] < 140
-                    and abs((q-p)[1]) < 42 and abs((r-p)[0]) < 42
-                    and coverage > 0.10 and np.median(err) < 2 * scale):
+            if getattr(self, "auto_pose", False):
+                valid = valid_axes(q-p, r-p)
+            else:
+                valid = (55 < (q-p)[0] < 140 and 55 < (r-p)[1] < 140
+                         and abs((q-p)[1]) < 42 and abs((r-p)[0]) < 42)
+            if not (valid and coverage > 0.10 and np.median(err) < 2 * scale):
                 continue
             def mapped(field):
                 raw = np.float32(config[field]) * (width / 3840)
                 return project(raw, H) * (frame.shape[1] / width)
             xy = mapped("tip_centers_4k")
-            if (xy < 0).any() or (xy >= frame.shape[1::-1]).any():
+            if not np.isfinite(xy).all() or (xy < 0).any() or (xy >= frame.shape[1::-1]).any():
                 continue
+            if anchor is not None and index == 0:
+                if use.sum() < 80 or np.median(err) > 1.3 * scale:
+                    continue
+            elif width == 960 and getattr(self, "auto_pose", False) and use.sum() >= 95:
+                pairs = [m for m, keep in zip(matches, use) if keep]
+                keys = [ref_key[m.queryIdx] for m in pairs]
+                current = desc[[m.trainIdx for m in pairs]].copy()
+                candidates[name] = (name, (config, keys, current))
             options.append(dict(template=name, inliers=int(use.sum()),
+                                turned=bool(abs((q-p)[1])>12 or (q-p)[0]<0),
                                 median_inlier_px=round(float(np.median(err) * frame.shape[1] / width), 2),
                                 points=xy.tolist(), exclude=mapped("nearby_exclusions_4k").tolist()))
+            if anchor is not None and index == 0:
+                break
         options.sort(key=lambda result: -result["inliers"])
         if not options or (len(options) > 1 and options[0]["inliers"] < 1.5 * options[1]["inliers"]):
             return None
         result=options[0]
         name=result["template"]
-        if name in self.detail:
+        if name in candidates:
+            self.session_ref = candidates[name]
+        if name in self.detail and not result["turned"]:
             self.refine_exclusions(frame,result,name)
         return result
 
@@ -378,14 +410,28 @@ class TopLocator:
         self.full = Locator(folder)
         from camera_profile import current
         profile = current()
-        if profile:
-            self.accepted_template = "site_top"
-            for locator in (self.fast, self.full):
-                locator.refs = {"site_top": profile.refs[locator.width]}
+        local = ROOT / "runs" / "camera_profile.npz"
+        if profile is None and local.is_file():
+            from camera_profile import CameraProfile
+            profile = CameraProfile(local)
+        for locator in (self.fast, self.full):
+            locator.auto_pose = True
+            locator.refs = {"B_top": locator.refs["B_top"]}
+            if profile:
+                locator.refs["site_top"] = profile.refs[locator.width]
+        self.allowed_templates = tuple(self.full.refs)
 
     def locate(self, frame):
         result = self.fast.locate(frame)
-        if (result and result["template"] == self.accepted_template and result["inliers"] >= 60
+        if (result and result.get("turned")):
+            precise = self.full.locate(frame)
+            if precise is None or precise["template"] != result["template"]:
+                return None
+            delta = np.subtract(precise["points"],result["points"])
+            if np.linalg.norm(delta,axis=1).max() > 16 * frame.shape[1] / 1920:
+                return None
+            return precise
+        if (result and result["template"] in getattr(self, "allowed_templates", ("B_top",)) and result["inliers"] >= 60
                 and result["median_inlier_px"] <= 2.5 * frame.shape[1] / 1920):
             return result
         return self.full.locate(frame)

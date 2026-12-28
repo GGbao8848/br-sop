@@ -59,7 +59,7 @@ def load_settings(path):
     return LampSettings(**json.loads(path.read_text(encoding="utf8")))
 
 
-def lamp(frame, cfg=DEFAULT, info=None):
+def lamp(frame, cfg=DEFAULT, info=None, background=None):
     """Return the strongest spot in station coordinates, optionally explain filtering."""
     x0,y0,x1,y1 = cfg.bounds()
     small = cv.resize(frame, (960,540), interpolation=cv.INTER_NEAREST)
@@ -72,7 +72,7 @@ def lamp(frame, cfg=DEFAULT, info=None):
     if info is not None:
         info.update(reason="未找到符合亮度和色差的红点", box=None, red=0, area=0)
     profile = current()
-    if profile:
+    if profile and background is None:
         def allowed(contour):
             x,y,w,h = cv.boundingRect(contour)
             x,y = 2*(x+x0),2*(y+y0)
@@ -90,6 +90,10 @@ def lamp(frame, cfg=DEFAULT, info=None):
         bright = int(r[roi].max())
         sat = int(diff[roi].max())
         u,v = x+x0+w//2,y+y0+h//2
+        if background is not None:
+            base = int(background[v,u])
+            if base and bright < max(245,base+48):
+                continue
         reason = ""
         if area>cfg.area or max(w,h)>max(12,2.4*cfg.area**.5):
             reason="亮点过大"

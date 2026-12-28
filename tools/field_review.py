@@ -27,7 +27,7 @@ def register(loc,view,img):
     result=loc.locate(img)
     if result is None: return None,0
     if view=="side": return result[:2]
-    if result["template"]!=getattr(loc, "accepted_template", "B_top"): return None,0
+    if result["template"] not in getattr(loc, "allowed_templates", (getattr(loc, "accepted_template", "B_top"),)): return None,0
     return np.float32(result["points"]+result["exclude"]),result["inliers"]
 
 class Model:

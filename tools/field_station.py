@@ -426,6 +426,7 @@ class Camera:
         scene=getattr(self.live,"scene",None) if self.view=="top" else None
         if scene is not None:
             info+=" · 已学空台"
+            if getattr(scene,"lamp_background",None) is not None:info+=" · 已学红色背景"
             if visible:
                 for poly in scene.contours:
                     cv.polylines(vis,[poly//2],True,(30,120,255),2)
@@ -826,6 +827,7 @@ class App:
                 self.session.log("setup",self.start_time,detector=self.live.detector_name,count_mode=mode,point_order=self.live.point_order,
                                  lamp_settings=vars(self.live.settings),learned_table=bool(profile),
                                  camera_profile="site" if self.site_camera else "default",
+                                 learned_red=bool(getattr(profile,"lamp_background",None) is not None),
                                  exclusions=len(profile.polygons) if profile else 0)
             self.live.offline_replay = bool(self.replay)
             self.live.start(self.session)

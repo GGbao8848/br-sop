@@ -1,5 +1,6 @@
 """Local top-camera calibration. Coordinates are in the normalized 1920x1080 view."""
 import json
+import base64
 
 import cv2 as cv
 import numpy as np
@@ -39,6 +40,7 @@ class Scene:
                 raise ValueError("无效空台样本")
             reference = a.astype(np.uint8)
         self.reference = reference
+        self.lamp_background = None
 
     def protected(self, point):
         return any(cv.pointPolygonTest(p,tuple(map(float,point)),True) >= -38
@@ -71,7 +73,9 @@ class Scene:
     def encode(self):
         if self.reference is None:
             raise ValueError("请先学习空台")
-        return json.dumps(dict(version=1, polygons=self.polygons,
+        bg = self.lamp_background
+        encoded = None if bg is None else base64.b64encode(bg.tobytes()).decode("ascii")
+        return json.dumps(dict(version=1, polygons=self.polygons, lamp_background=encoded,
                                reference=self.reference.tolist()))
 
     @classmethod
@@ -81,4 +85,8 @@ class Scene:
         data=json.loads(path.read_text(encoding="utf8"))
         if not isinstance(data,dict) or data.get("version")!=1 or data.get("reference") is None:
             raise ValueError("请重新学习空台")
-        return cls(data["polygons"],data["reference"])
+        scene = cls(data["polygons"],data["reference"])
+        if data.get("lamp_background") is not None:
+            raw = base64.b64decode(data["lamp_background"],validate=True)
+            scene.lamp_background = np.frombuffer(raw,dtype=np.uint8).reshape(540,960)
+        return scene

@@ -97,11 +97,17 @@ def show(app):
             img=frame[1]
             vis=cv.resize(img,(480,270))
             from camera_profile import current
-            if current():
+            background=getattr(live.scene,"lamp_background",None)
+            if background is not None:
+                hint.configure(text=hint.cget("text")+" · 橙线为已学红色背景")
+                mask=cv.resize(background,(480,270),interpolation=cv.INTER_NEAREST)
+                outlines=cv.findContours((mask>0).astype("uint8"),cv.RETR_EXTERNAL,cv.CHAIN_APPROX_SIMPLE)[0]
+                cv.drawContours(vis,outlines,-1,(0,150,255),1)
+            elif current():
                 for x,y,r,b in current().zones:
                     cv.rectangle(vis,(x//4,y//4),(r//4,b//4),(0,150,255),1)
             preview={}
-            pos=lamp(img,cfg,preview)
+            pos=lamp(img,cfg,preview,background)
             if preview["box"]:
                 x,y,w,h=preview["box"]
                 cv.rectangle(vis,(x//2-4,y//2-4),((x+w)//2+4,(y+h)//2+4),
