@@ -72,3 +72,34 @@ class LampSettingsTests(unittest.TestCase):
         info = {}
         self.assertIsNone(lamp(frame, info=info))
         self.assertIn("边界", info["reason"])
+
+    def test_rapid_early_once_and_rearm(self):
+        live = lamp_demo.LampLive.__new__(lamp_demo.LampLive)
+        live.change = lamp_demo.TopChange()
+        live.piece = None
+        live.clear(0)
+        live.settings = LampSettings(rapid=1, frames=3, gap=100)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"rapid.json"
+            live.settings.save(path)
+            self.assertEqual(load_settings(path), live.settings)
+            path.write_text('{"frames": 4}')
+            self.assertEqual(load_settings(path).rapid, 0)
+        spot = (150,130)
+        samples = [spot]*55 + [None]*4 + [spot]*3
+        with patch.object(lamp_demo, "lamp", side_effect=samples):
+            for i in range(len(samples)):
+                live.read_lamp(None, i*.04, i*.04)
+                self.assertEqual(len(live.pending), 0 if i<2 else 1 if i<61 else 2)
+
+    def test_rapid_rejects_short_flash_and_motion(self):
+        live = lamp_demo.LampLive.__new__(lamp_demo.LampLive)
+        live.change = lamp_demo.TopChange()
+        live.piece = None
+        live.clear(0)
+        live.settings = LampSettings(rapid=1, frames=3, gap=100)
+        samples = [(120,100)]*2 + [None]*4 + [(120+i*14,100) for i in range(6)] + [None]*4
+        with patch.object(lamp_demo, "lamp", side_effect=samples):
+            for i in range(len(samples)):
+                live.read_lamp(None, i*.04, i*.04)
+        self.assertFalse(live.pending)

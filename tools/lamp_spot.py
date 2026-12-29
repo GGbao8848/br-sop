@@ -20,6 +20,7 @@ class LampSettings:
     jitter: int = 10
     gap: int = 200
     duration: int = 1600
+    rapid: int = 0
 
     def __post_init__(self):
         for key, (_, lo, hi) in FIELDS.items():
@@ -49,6 +50,7 @@ FIELDS = {
     "area": ("最大亮点面积", 4, 2000), "frames": ("最少亮灯帧数", 3, 20),
     "jitter": ("位置容差 px", 3, 60), "gap": ("允许间隔 ms", 80, 400),
     "duration": ("最长亮灯 ms", 500, 2000),
+    "rapid": ("快速触发", 0, 1),
 }
 DEFAULT = LampSettings()
 

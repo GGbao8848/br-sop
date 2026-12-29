@@ -378,6 +378,7 @@ class LampLive(Live):
         self.lamp_preview=None
         self.last_light=-1e9
         self.last_pos=None
+        self.triggered=False
 
     def streams_ready(self,at):
         return all(v in self.last_packet and abs(at-self.last_packet[v][0])<.32
@@ -395,6 +396,19 @@ class LampLive(Live):
         background=getattr(self.scene,"lamp_background",None)
         pos=lamp(img,cfg,info) if background is None else lamp(img,cfg,info,background)
         self.lamp_preview=(arrival,pos)
+        if self.triggered:
+            if pos is not None:
+                self.last_light=at
+            elif at-self.last_light >= cfg.gap/1000:
+                self.triggered=False
+            if self.triggered:
+                if info is not None:
+                    info.update(reason="已触发，等待熄灭", frames=cfg.frames,
+                                result=self.last_result, arrival=arrival)
+                    self.diagnostic=info
+                    self.debug_frame=(time.monotonic(),img)
+                self.dispatch(flush=False,clock=at)
+                return
         if self.hits and at-self.hits[-1][0]>cfg.gap/1000:
             # Two compression dropouts at 25 fps can break one stationary
             # flash. Bridge them only for the calibrated 102 profile.
@@ -419,15 +433,24 @@ class LampLive(Live):
             self.blocked=True
             self.last_result="长亮已排除"
             self.hits.clear()
+        if cfg.rapid and len(self.hits)>=cfg.frames:
+            recent=self.hits[-cfg.frames:]
+            pts=np.array([p for _,p in recent])
+            if (recent[-1][0]-recent[0][0] <= (cfg.frames-1)*.06
+                    and np.max(np.linalg.norm(pts-np.median(pts,axis=0),axis=1)) < cfg.jitter):
+                self.hits[:]=recent
+                self.queue_light(early=True)
+                self.triggered=True
         if info is not None:
-            if self.blocked:info["reason"]="长亮已排除，等待熄灭"
+            if self.triggered:info["reason"]="已触发，等待熄灭"
+            elif self.blocked:info["reason"]="长亮已排除，等待熄灭"
             elif pos:info["reason"]="候选稳定性待判定" if len(self.hits)>=cfg.frames else "采集亮灯帧"
             info.update(frames=len(self.hits),result=self.last_result,arrival=arrival)
             self.diagnostic=info
             self.debug_frame=(time.monotonic(),img)
         self.dispatch(flush=False,clock=at)
 
-    def queue_light(self):
+    def queue_light(self,early=False):
         cfg=self.settings
         if self.hits:self.last_result=f"仅 {len(self.hits)} 帧，未触发"
         if len(self.hits)>=cfg.frames:
@@ -437,7 +460,7 @@ class LampLive(Live):
             self.last_result="位置不稳，未触发"
             if len(ix)>=max(cfg.frames,.65*len(pts)):
                 self.last_result=f"已触发 {len(ix)} 帧，交俯视确认"
-                t=self.hits[ix[len(ix)//2]][0]
+                t=self.hits[ix[-1] if early else ix[len(ix)//2]][0]
                 self.pending.append((t,(xy.tolist(),len(ix)),self.change.hold))
         self.hits.clear()
 
@@ -457,8 +480,7 @@ class LampLive(Live):
             self.tails=[clip for clip in self.tails if not clip.collect(self.buffers,flush)]
 
     def dispatch(self,flush=True,clock=None):
-        # Called under the ingest lock. The pulse has ended, so no provisional
-        # green can be produced by a long light or an unstable cluster.
+        # Rapid mode can submit a stable pulse while the lamp is still on.
         if flush:self.queue_light()
         while self.pending and self.piece:
             at,strong,suspended=self.pending[0]

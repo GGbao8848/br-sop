@@ -32,7 +32,8 @@ def show(app):
             messagebox.showerror("未保存",str(e),parent=win)
             return
         live.settings=config
-        app.msg.set("红灯参数已保存，下次开始生效")
+        mode="快速" if config.rapid else "标准"
+        app.msg.set(f"红灯参数已保存 · {mode} · {config.frames} 帧，下次开始生效")
         close()
     def close():
         live.debug=False
@@ -60,9 +61,21 @@ def show(app):
     canvas.bind("<Button-1>",start)
     canvas.bind("<B1-Motion>",drag)
     for i,(k,(label,lo,hi)) in enumerate(FIELDS.items()):
+        if k=="rapid":
+            ttk.Checkbutton(body,text="快速触发",variable=values[k],onvalue="1",
+                            offvalue="0").grid(row=8,column=2,columnspan=2,sticky="w")
+            continue
         r,c=3+i//2,2*(i%2)
         ttk.Label(body,text=label).grid(row=r,column=c,sticky="w",pady=3)
         ttk.Spinbox(body,textvariable=values[k],from_=lo,to=hi,width=7).grid(row=r,column=c+1)
+    def fast(frames):
+        values["rapid"].set("1")
+        values["frames"].set(str(frames))
+        values["gap"].set("100")
+    ttk.Button(body,text="快速 · 4 帧",command=lambda:fast(4)).grid(row=9,column=1)
+    ttk.Button(body,text="灵敏 · 3 帧",command=lambda:fast(3)).grid(row=9,column=2)
+    ttk.Label(body,text="快速模式不等熄灯，长亮也可能触发。仍需俯视确认。").grid(
+        row=11,column=0,columnspan=4,sticky="w")
     ttk.Button(body,text="恢复默认值",command=reset).grid(row=9,column=0,pady=8)
     apply=ttk.Button(body,text="保存并应用",command=save)
     apply.grid(row=9,column=3)
