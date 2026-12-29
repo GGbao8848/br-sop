@@ -133,6 +133,45 @@ def vote(points,ends):
     return i
 
 
+def resolve_vertical_pair(points, boxes, frames, index):
+    """Disambiguate a truncated tool box using shaft edges and the tip rim."""
+    upper, lower = LABELS.index("P08"), LABELS.index("P09")
+    if index not in (None, upper) or len(points) <= max(upper, lower):
+        return index
+    dx, dy = np.subtract(points[lower], points[upper])
+    if abs(dx) > 20 or not 52 <= dy <= 82:
+        return index
+    x, y = np.rint(points[lower]).astype(int)
+    boxes = np.asarray(boxes, dtype=float)
+    centres = (boxes[:,0] + boxes[:,2]) / 2
+    bottom = boxes[:,3] - y
+    widths = boxes[:,2] - boxes[:,0]
+    if (np.any(abs(centres-x) > 25) or np.any(bottom < -42)
+            or np.any(bottom > 15) or np.any(widths < 40)
+            or np.any(widths > 95) or np.any(boxes[:,3]-boxes[:,1] < 115)):
+        return index
+    # In this overlap band the box alone cannot justify an upper hit.
+    if np.ptp(centres) > 9 or np.ptp(bottom) > 18:
+        return None
+    ends = []
+    for j in (1,4,7):
+        frame = frames[j]
+        if (frame is None or x < 21 or y < 47 or x+21 > frame.shape[1]
+                or y+9 > frame.shape[0]):
+            return None
+        patch = cv.cvtColor(frame[y-47:y+9,x-21:x+21], cv.COLOR_BGR2GRAY)
+        # The exposed stud alone also has a bright rim, but lacks the shaft.
+        gx = cv.Sobel(patch, cv.CV_32F, 1, 0)[1:29,1:-1]
+        cols = np.nonzero(np.abs(gx) > 85)[1]
+        if len(cols) < 65:
+            return None
+        rim = cv.Sobel(patch, cv.CV_32F, 0, 1)[36:-1,13:29].mean(axis=1)
+        if rim.max() < 100:
+            return None
+        ends.append([x + np.median(cols)-20, y + np.argmax(rim)-11])
+    return lower if vote(points, np.asarray(ends)) == lower else None
+
+
 def upright_lower_point(points, boxes):
     """A tall upright box can stop just before the lower stud of a close pair."""
     boxes = np.asarray(boxes, dtype=float)
@@ -271,6 +310,9 @@ def decide(model,frames,event,scene=None):
         if i is None:
             i=upright_lower_point(points,boxes)
             if i is not None:event["tip_source"]="upright_lower_edge"
+    if getattr(model.loc,"short_diagonal",False) is True and i in (None, LABELS.index("P08")):
+        i=resolve_vertical_pair(points,boxes,frames,i)
+        if i == LABELS.index("P09"):event["tip_source"]="overhead_shaft_rim"
     if i is None:return "俯视工具未停稳或点位有歧义"
     key=LABELS[i]
     if i<COUNT and scene is not None and scene.protected(points[i]):

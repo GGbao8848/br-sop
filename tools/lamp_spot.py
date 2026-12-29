@@ -59,7 +59,7 @@ def load_settings(path):
     return LampSettings(**json.loads(path.read_text(encoding="utf8")))
 
 
-def _tool_context(image, u, v, masked):
+def _tool_context(image, u, v, masked, bright=255):
     """Calibrated side view: cool backlit display below the red LED."""
     screen = image[v+5:v+40, max(0,u-17):u+18]
     if not screen.size:
@@ -67,8 +67,16 @@ def _tool_context(image, u, v, masked):
     b,_,r = cv.split(screen)
     cold = cv.inRange(screen, (145,130,0), (255,255,255))
     pixels = cv.countNonZero(cv.bitwise_and(cold, cv.compare(cv.subtract(b,r),12,cv.CMP_GE)))
-    if pixels < (60 if masked else 16):
+    if pixels < 16:
         return False
+    angled = masked and (pixels < 60 or bright < 245)
+    if angled:
+        # A rotated handle foreshortens the display to a narrow bright strip.
+        strip = cv.inRange(screen, (155,145,120), (255,255,255))
+        x,y,w,h = cv.boundingRect(strip)
+        if not (3 <= w <= 10 and h >= 23 and y <= 5 and abs(x+w/2-17) <= 10
+                and cv.countNonZero(strip) >= .4*w*h):
+            return False
     # A phone screen can illuminate fingers red too. Require amber tool trim.
     trim = image[max(0,v-14):v+15, max(0,u-14):u+15]
     housing = cv.inRange(trim, (0,0,0), (74,74,74))
@@ -76,7 +84,7 @@ def _tool_context(image, u, v, masked):
         return False
     b,g,_ = cv.split(trim)
     warm = cv.inRange(trim, (0,76,110), (255,255,255))
-    return cv.countNonZero(cv.bitwise_and(warm, cv.compare(cv.subtract(g,b),35,cv.CMP_GT))) >= 8
+    return cv.countNonZero(cv.bitwise_and(warm, cv.compare(cv.subtract(g,b),35,cv.CMP_GT))) >= (45 if angled else 8)
 
 
 def lamp(frame, cfg=DEFAULT, info=None, background=None):
@@ -114,7 +122,7 @@ def lamp(frame, cfg=DEFAULT, info=None, background=None):
         if background is not None:
             base = int(background[v,u])
             masked = base and bright < max(245,base+48)
-            if masked and not (screen_gate and bright >= 245 and sat >= cfg.contrast+37):
+            if masked and not (screen_gate and bright >= 230 and sat >= cfg.contrast+37):
                 continue
         reason = ""
         if area>cfg.area or max(w,h)>max(12,2.4*cfg.area**.5):
@@ -125,7 +133,7 @@ def lamp(frame, cfg=DEFAULT, info=None, background=None):
             reason="形状不符合灯点"
         elif bright<cfg.red+min(18,255-cfg.red) or sat<cfg.contrast+13:
             reason="亮度或红色差值不足"
-        elif screen_gate and not _tool_context(small,u,v,masked):
+        elif screen_gate and not _tool_context(small,u,v,masked,bright):
             reason="缺少工具背光屏或外壳特征"
         else:
             radius=max(6,w,h)
