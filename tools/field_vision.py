@@ -73,6 +73,7 @@ class Locator:
             self.refs[name] = (cfg[name], key, desc)
 
     def locate(self, frame):
+        self.site_matches = None
         width = self.width
         scale = width / 1440
         image = gray(frame, width)
@@ -87,8 +88,12 @@ class Locator:
         if anchor is not None:
             references.insert(0, anchor)
         candidates = {}
+        site_pairs = None
         for index, (name, (config, ref_key, ref_desc)) in enumerate(references):
-            matches = [m for m, n in self.bf.knnMatch(ref_desc, desc, k=2)
+            pairs_knn = self.bf.knnMatch(ref_desc, desc, k=2)
+            if name=="site_top" and (anchor is None or index!=0):
+                site_pairs = pairs_knn
+            matches = [m for m, n in pairs_knn
                        if m.distance < 0.72 * n.distance]
             if len(matches) < 24:
                 continue
@@ -130,6 +135,8 @@ class Locator:
                                 points=xy.tolist(), exclude=mapped("nearby_exclusions_4k").tolist()))
             if anchor is not None and index == 0:
                 break
+        if not options and site_pairs is not None and getattr(self, "auto_pose", False):
+            return self.recover_site(frame,key,desc,site_pairs)
         options.sort(key=lambda result: -result["inliers"])
         if not options or (len(options) > 1 and options[0]["inliers"] < 1.5 * options[1]["inliers"]):
             return None
@@ -140,6 +147,54 @@ class Locator:
         if name in self.detail and not result["turned"]:
             self.refine_exclusions(frame,result,name)
         return result
+
+    def recover_site(self, frame, key, desc, pairs):
+        """Reacquire from the original site reference, never a previous pose."""
+        _, ref_key, ref_desc = self.refs["site_top"]
+        reverse = self.bf.match(desc, ref_desc)
+        matches = [m for m,n in pairs if m.distance < .84*n.distance
+                   and reverse[m.trainIdx].trainIdx == m.queryIdx]
+        if len(matches) < 24:
+            return None
+        a = np.float32([ref_key[m.queryIdx].pt for m in matches])
+        b = np.float32([key[m.trainIdx].pt for m in matches])
+        scale = self.width / 960
+        self.site_matches = (a/scale,b/scale)
+        return self.fit_site(frame,a,b)
+
+    def fit_site(self,frame,a,b,combined=False):
+        config = self.refs["site_top"][0]
+        scale = self.width / 960
+        H, mask = cv.findHomography(a,b,cv.USAC_MAGSAC,
+                                    (3.5 if combined else 3)*scale,maxIters=10000 if combined else 2000)
+        if H is None or mask is None or mask.sum() < 24 or mask.mean() < (.15 if combined else .16):
+            return None
+        use = mask.ravel().astype(bool)
+        support = a[use] / scale
+        if combined:
+            # The same feature can occur at both resolutions.
+            if len(np.unique(np.rint(support/4),axis=0)) < 18:
+                return None
+        if (cv.contourArea(cv.convexHull(support)) < (.14 if combined else .16)*960*540
+                or np.ptp(support[:,0]) < 480 or np.ptp(support[:,1]) < 150):
+            return None
+        err = np.median(np.linalg.norm(project(a[use],H)-b[use],axis=1))
+        if not np.isfinite(err) or err > 2*scale:
+            return None
+        # Check local scale and handedness across the part, including both ends.
+        for x,y in ((150,230),(480,270),(810,230),(480,430)):
+            p,q,r = project(np.float32([[x,y],[x+50,y],[x,y+50]])*scale,H)/scale
+            if not valid_axes(2*(q-p),2*(r-p)):
+                return None
+        def mapped(field):
+            return project(np.float32(config[field])*(self.width/3840),H)*(frame.shape[1]/self.width)
+        xy,other = mapped("tip_centers_4k"),mapped("nearby_exclusions_4k")
+        if not np.isfinite(xy).all() or not np.isfinite(other).all() or (xy<0).any() or (xy>=frame.shape[1::-1]).any():
+            return None
+        return dict(template="site_top", recovered=True, inliers=int(mask.sum()),
+                    turned=bool(abs((q-p)[1])>6 or (q-p)[0]<0),
+                    median_inlier_px=round(float(err)*frame.shape[1]/self.width,2),
+                    points=xy.tolist(), exclude=other.tolist())
 
     def refine_exclusions(self,frame,result,name):
         """Bounded template check only for configured small distractors."""
@@ -432,7 +487,19 @@ class TopLocator:
             if np.linalg.norm(delta,axis=1).max() > 16 * frame.shape[1] / 1920:
                 return None
             return precise
+        if result and result.get("recovered"):
+            return result
         if (result and result["template"] in getattr(self, "allowed_templates", ("B_top",)) and result["inliers"] >= 60
                 and result["median_inlier_px"] <= 2.5 * frame.shape[1] / 1920):
             return result
-        return self.full.locate(frame)
+        precise = self.full.locate(frame)
+        if precise is not None:
+            return precise
+        # Both attempts were made on this exact frame. Pool their independent
+        # matches in the 960 grid only when neither scale could register alone.
+        small = getattr(self.fast,"site_matches",None)
+        large = getattr(self.full,"site_matches",None)
+        if not isinstance(small,tuple) or not isinstance(large,tuple):
+            return None
+        a,b = (np.vstack(pair) for pair in zip(small,large))
+        return self.fast.fit_site(frame,a,b,combined=True)
