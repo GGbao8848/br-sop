@@ -29,6 +29,8 @@ class LampSettings:
                 raise ValueError(f"{FIELDS[key][0]} 需要 {lo} 到 {hi} 的整数")
         if self.right-self.left < 5 or self.bottom-self.top < 5:
             raise ValueError("检测区域的宽高至少为画面的 5%")
+        if self.frames == 2 and not self.rapid:
+            raise ValueError("2 帧仅用于快速触发，请勾选快速触发或改为至少 3 帧")
         if self.duration < (self.frames-1)*40 + self.gap:
             raise ValueError("最长亮灯时间过短，请增大或减少帧数")
 
@@ -47,7 +49,7 @@ FIELDS = {
     "left": ("左边界 %", 0, 95), "top": ("上边界 %", 0, 95),
     "right": ("右边界 %", 5, 100), "bottom": ("下边界 %", 5, 100),
     "red": ("最低红色亮度", 80, 250), "contrast": ("最低红色差值", 15, 150),
-    "area": ("最大亮点面积", 4, 2000), "frames": ("最少亮灯帧数", 3, 20),
+    "area": ("最大亮点面积", 4, 2000), "frames": ("最少亮灯帧数", 2, 20),
     "jitter": ("位置容差 px", 3, 60), "gap": ("允许间隔 ms", 80, 400),
     "duration": ("最长亮灯 ms", 500, 2000),
     "rapid": ("快速触发", 0, 1),

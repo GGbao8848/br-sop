@@ -285,6 +285,22 @@ def short_diagonal_point(points,boxes,frames):
 _pose_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="top-pose")
 
 
+def explain_unresolved(points, boxes):
+    """Explain the failed geometric vote without relaxing its thresholds."""
+    ends=np.array([contact(b) for b in boxes])
+    spread=np.max(np.linalg.norm(ends-ends.mean(axis=0),axis=1))
+    if spread>12:
+        return f"俯视尖端估计不稳，最大偏移 {spread:.1f} px"
+    distances=np.linalg.norm(ends[:,None,:]-points[None,:,:],axis=2)
+    nearest=np.argmin(distances,axis=1)
+    if not np.all(nearest==nearest[0]):
+        return "俯视三帧最近点不一致"
+    farthest=distances[:,nearest[0]].max()
+    if farthest>38:
+        return f"俯视尖端离最近点过远，最大距离 {farthest:.1f} px"
+    return "俯视相邻点难区分，接触位置待确认"
+
+
 def decide(model,frames,event,scene=None):
     # Only the centre image of this pulse can supply its geometry.
     pose = _pose_worker.submit(register, model.loc, "top", frames[4])
@@ -292,7 +308,8 @@ def decide(model,frames,event,scene=None):
     try:
         for index in (1,4,7):
             b,_,_=model.predict(frames[index])
-            if len(b)!=1:return "俯视工具不唯一或缺失"
+            if len(b)!=1:
+                return "俯视未找到工具框" if len(b)==0 else f"俯视发现 {len(b)} 个工具框"
             boxes.append(b[0]*1.5)
     finally:
         points,n=pose.result()
@@ -313,7 +330,7 @@ def decide(model,frames,event,scene=None):
     if getattr(model.loc,"short_diagonal",False) is True and i in (None, LABELS.index("P08")):
         i=resolve_vertical_pair(points,boxes,frames,i)
         if i == LABELS.index("P09"):event["tip_source"]="overhead_shaft_rim"
-    if i is None:return "俯视工具未停稳或点位有歧义"
+    if i is None:return explain_unresolved(points,boxes)
     key=LABELS[i]
     if i<COUNT and scene is not None and scene.protected(points[i]):
         event.update(state="unknown", geometry="unknown", joint="", blocked_point=key,
@@ -409,6 +426,9 @@ class LampLive(Live):
                     self.debug_frame=(time.monotonic(),img)
                 self.dispatch(flush=False,clock=at)
                 return
+        if cfg.frames==2 and self.hits and not 0 < at-self.hits[-1][0] <= .06:
+            # Two-frame mode must not bridge missing frames or a clock jump.
+            self.hits.clear()
         if self.hits and at-self.hits[-1][0]>cfg.gap/1000:
             # Two compression dropouts at 25 fps can break one stationary
             # flash. Bridge them only for the calibrated 102 profile.
@@ -433,6 +453,9 @@ class LampLive(Live):
             self.blocked=True
             self.last_result="长亮已排除"
             self.hits.clear()
+        if cfg.frames==2 and len(self.hits)==2:
+            if np.linalg.norm(np.subtract(self.hits[0][1],self.hits[1][1])) >= cfg.jitter:
+                self.hits.pop(0)
         if cfg.rapid and len(self.hits)>=cfg.frames:
             recent=self.hits[-cfg.frames:]
             pts=np.array([p for _,p in recent])

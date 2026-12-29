@@ -72,9 +72,12 @@ def show(app):
         values["rapid"].set("1")
         values["frames"].set(str(frames))
         values["gap"].set("100")
-    ttk.Button(body,text="快速 · 4 帧",command=lambda:fast(4)).grid(row=9,column=1)
-    ttk.Button(body,text="灵敏 · 3 帧",command=lambda:fast(3)).grid(row=9,column=2)
-    ttk.Label(body,text="快速模式不等熄灯，长亮也可能触发。仍需俯视确认。").grid(
+    presets=ttk.Frame(body)
+    presets.grid(row=9,column=1,columnspan=2)
+    for title,n in (("快速",4),("灵敏",3),("极速",2)):
+        ttk.Button(presets,text=f"{title} · {n} 帧",width=10,
+                   command=lambda count=n:fast(count)).pack(side="left")
+    ttk.Label(body,text="极速 2 帧易受短闪影响。快速模式不排除长亮，仍需俯视确认。").grid(
         row=11,column=0,columnspan=4,sticky="w")
     ttk.Button(body,text="恢复默认值",command=reset).grid(row=9,column=0,pady=8)
     apply=ttk.Button(body,text="保存并应用",command=save)

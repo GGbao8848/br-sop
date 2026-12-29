@@ -103,3 +103,23 @@ class LampSettingsTests(unittest.TestCase):
             for i in range(len(samples)):
                 live.read_lamp(None, i*.04, i*.04)
         self.assertFalse(live.pending)
+
+    def test_two_frames_require_rapid_and_adjacent_stable_samples(self):
+        with self.assertRaises(ValueError):
+            LampSettings(frames=2)
+        with self.assertRaises(ValueError):
+            LampSettings(rapid=1,frames=1)
+        for second,delay,expected in [((102,100),.04,1),((102,100),.08,0),
+                                      ((113,100),.04,0),((102,100),0,0)]:
+            live = lamp_demo.LampLive.__new__(lamp_demo.LampLive)
+            live.change = lamp_demo.TopChange()
+            live.piece = None
+            live.clear(0)
+            live.settings = LampSettings(rapid=1, frames=2, gap=100)
+            with patch.object(lamp_demo, "lamp", side_effect=[(100,100),second,None]):
+                live.read_lamp(None,0,0)
+                self.assertFalse(live.pending)
+                live.read_lamp(None,delay,delay)
+                self.assertEqual(len(live.pending),expected)
+                live.read_lamp(None,.3,.3)
+                self.assertEqual(len(live.pending),expected)
