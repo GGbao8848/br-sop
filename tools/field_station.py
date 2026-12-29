@@ -195,6 +195,8 @@ class Camera:
         self.clock_base=None
         self.preview=None
         self.pose_result=None
+        self.arrival=None
+        self.arrival_result=None
         self.preview_hint=None
         self.tool_result=None
         self.stream_start=0
@@ -208,7 +210,8 @@ class Camera:
     def start(self):
         self.worker.start()
         if self.view=="side" and self.live.lamp_only:return
-        self.annotator.start()
+        if not getattr(self.live,"arrival_only",False):
+            self.annotator.start()
         self.tracker.start()
 
     def finish(self):
@@ -323,6 +326,27 @@ class Camera:
                 self.ui.put(("error",TITLES[self.view]+"预览推理异常，请检查标定文件"))
                 self.stop.set()
 
+    def inspect_arrival(self, img, at, xy):
+        from tool_arrival import Arrival, visible_tools
+        if self.arrival is None:
+            self.arrival=Arrival()
+        live=self.live
+        piece=live.piece
+        found={}
+        if piece and not live.change.hold and xy is not None:
+            found=visible_tools(img,xy,COUNT,live.scene)
+        if self.arrival_result is not None and self.arrival_result[1] is not piece:
+            self.arrival=Arrival()
+        stable=self.arrival.update(at,found)
+        self.arrival_result=(at,piece,stable)
+
+    def arrivals(self, now):
+        result=self.arrival_result
+        if (not result or not self.live.piece or result[1] is not self.live.piece
+                or self.live.change.hold or not 0<=now-result[0]<.8):
+            return {}
+        return result[2]
+
     def track_pose(self):
         # One owner for the mutable locator. No queue of old images.
         stamp=0
@@ -356,6 +380,7 @@ class Camera:
                 if self.view=="top" and getattr(self.live,"lamp_only",False):
                     interval=min(interval,1.25)
                 if self.view=="side" and seeded:interval=.45
+                if getattr(self.live,"arrival_only",False):interval=.15
                 if previous is not None and at-stamp<interval:continue
                 stamp=at
                 xy,n=register(self.model.loc,self.view,img)
@@ -367,6 +392,8 @@ class Camera:
                 self.preview_hint=(at,hint) if hint is not None else None
                 self.pose_result=(at,xy,n)
                 self.live.observe(self.view,at,img,None,xy,True)
+                if getattr(self.live,"arrival_only",False):
+                    self.inspect_arrival(img,at,xy)
         except Exception:
             if not self.stop.is_set():
                 self.ui.put(("error",TITLES[self.view]+"配准异常，请检查标定文件"))
@@ -392,6 +419,9 @@ class Camera:
         return self.preview
 
     def lamp_image(self,img,at,visible):
+        if getattr(self.live,"arrival_only",False):
+            self.preview=(cv.resize(img,(960,540)) if visible else None,"仅录像",at)
+            return
         light=self.live.lamp_preview
         pos=light[1] if light and 0<=at-light[0]<.15 else None
         vis=cv.resize(img,(960,540)) if visible else None
@@ -404,6 +434,12 @@ class Camera:
         # Offline replay stays deterministic and uses the original frame.
         if self.view=="side" and self.live.lamp_only:
             self.lamp_image(img,at,True)
+            return
+        if getattr(self.live,"arrival_only",False):
+            xy,n=register(self.model.loc,self.view,img)
+            self.live.observe(self.view,at,img,None,xy,True)
+            self.inspect_arrival(img,at,xy)
+            self.render(img,at,None,None,xy,n)
             return
         boxes,red,_=self.model.predict(img)
         fresh=at>=self.update
@@ -434,12 +470,14 @@ class Camera:
                 blocked=[LABELS[i] for i,pt in enumerate(registered[:COUNT]) if scene.protected(pt)]
                 if blocked:info+=" · 遮挡 "+" ".join(blocked)
         elif self.view=="top" and LAMP_ONLY:info+=" · 未学习空台（绿色台面）"
+        arrival=getattr(self.live,"arrival_only",False)
+        active=self.arrivals(at).values() if arrival else ()
         if visible and registered is not None:
             pts=registered[0] if self.view=="side" else registered
             for k,pt in enumerate(pts):
                 x,y=np.rint(pt*.5).astype(int)
                 color=(70,216,255) if k<COUNT else (150,138,133)
-                if k<COUNT and self.live and LABELS[k] in self.live.checked:color=(105,240,73)
+                if k<COUNT and self.live and (k in active if arrival else LABELS[k] in self.live.checked):color=(105,240,73)
                 if scene is not None and k<COUNT and scene.protected(pt):color=(30,120,255)
                 if LAMP_ONLY and self.live.change.hold:color=(150,150,150)
                 if tentative:color=(185,185,185)
@@ -455,6 +493,7 @@ class Camera:
                 cv.rectangle(vis,(x,y),(u,v),(255,214,40),2)
         if self.view=="side" and red is not None:info+="   ·   "+("发现红光，待判定" if red>=3 else "最近检测未见红光")
         count="检测更新中" if boxes is None else f"工具框 {len(boxes)}"
+        if arrival:count="到位检测"
         self.preview=(vis,f"{self.shape[0]} × {self.shape[1]}  ·  {count}  ·  "+info,at)
 
 
@@ -592,7 +631,7 @@ class App:
         lab(bar,"俯视定位 · 侧视红灯 · 不控制产线" if LAMP_ONLY else "反向件   ·   双路视觉确认   ·   不控制产线")
         if LAMP_ONLY:
             self.mode_picker=ttk.Combobox(bar,width=9,textvariable=self.count_mode,
-                                          values=("按序检测","无序检测"),state="readonly")
+                                          values=("按序检测","无序检测","到位检测"),state="readonly")
             self.mode_picker.pack(side="left",padx=6)
             self.widgets.append(self.mode_picker)
         btn(bar,"相机设置",self.toggle_settings)
@@ -689,7 +728,27 @@ class App:
         if self.settings.winfo_manager():self.settings.pack_forget()
         else:self.settings.pack(before=self.controls,fill="x",padx=18,pady=2)
 
+    def show_arrivals(self):
+        cam=self.cams.get("top")
+        found={}
+        if cam and self.mode in ("生产中","回放中"):
+            now=cam.arrival_result[0] if self.replay and cam.arrival_result else time.monotonic()
+            found=cam.arrivals(now)
+        good={LABELS[i] for i in found.values()}
+        self.plan.draw(good)
+        self.total.config(text="工具到位")
+        self.outcome.config(text="    ".join(f"{k}色工具  {LABELS[found[k]] if k in found else '未到位'}"
+                                            for k in ("黑","蓝")),fg="#365064")
+        for code,(cell,num,state) in zip(LABELS,self.tiles):
+            ok=code in good
+            bg,fg=point_colors(ok)
+            cell.config(bg=bg)
+            num.config(bg=bg,fg=fg)
+            state.config(bg=bg,fg=fg,text="已到位" if ok else "未到位")
+
     def show_points(self):
+        if LAMP_ONLY and self.count_mode.get()=="到位检测":
+            return self.show_arrivals()
         with self.live.lock:
             good=set(self.live.checked)
             waiting,hold=self.live.change.waiting,self.live.change.hold
@@ -723,7 +782,7 @@ class App:
         for code,(cell,num,state) in zip(LABELS,self.tiles):
             ok=code in good
             bg,fg=point_colors(ok,code==expected)
-            if cell.cget("bg")==bg:continue
+            if cell.cget("bg")==bg and state.cget("text") not in ("已到位","未到位"):continue
             cell.config(bg=bg)
             num.config(bg=bg,fg=fg)
             state.config(bg=bg,fg=fg,text="✓ 已确认" if ok else "当前应测" if code==expected else "待确认")
@@ -735,6 +794,9 @@ class App:
         return expected
 
     def refresh_legend(self,*_):
+        if self.count_mode.get()=="到位检测":
+            self.legend.config(text="黄色 未到位    绿色 已到位")
+            return
         ordered=self.count_mode.get()=="按序检测"
         self.legend.config(text=("蓝色 当前应测    " if ordered else "任意顺序    ")+
                            "黄色 待确认    绿色 已确认")
@@ -822,8 +884,9 @@ class App:
             if live_sop.DEMO:source="演示 · 不作验收"+(" · 回放" if self.replay else "")
             if LAMP_ONLY:
                 mode=self.count_mode.get()
-                self.live.point_order={"按序检测":self.ordered_targets,"无序检测":None}[mode]
-                source+=" · 俯视定位 / 侧视红灯 / "+mode
+                self.live.arrival_only=mode=="到位检测"
+                self.live.point_order=self.ordered_targets if mode=="按序检测" else None
+                source+=" · 俯视到位 / 侧视录像" if self.live.arrival_only else " · 俯视定位 / 侧视红灯 / "+mode
             self.session=Session(self.out,self.start_time,source,wall)
             self.last_report=self.out/"review.html"
             self.audit_view=None
@@ -958,6 +1021,8 @@ class App:
             self.clock.set(f"{self.mode}  {elapsed//60:02}:{elapsed%60:02}")
             piece=self.live.piece
             if online<2 and not self.replay:self.msg.set("等待双路画面 · 信号中断会自动重连，保留当前进度")
+            elif getattr(self.live,"arrival_only",False):
+                self.msg.set("仅显示当前工具位置，移开即清除。未判定拧紧结果。")
             elif piece and LAMP_ONLY and (piece.point_order is not None or self.live.change.hold):
                 if self.live.change.hold:self.msg.set("暂停计点 · 旧记录已保留，请移走工件，等待空台确认后重新放件")
                 elif expected:self.msg.set(f"请测 {expected}　｜　跳号不计，轮到时请重新检测")

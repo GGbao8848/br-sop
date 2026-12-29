@@ -408,6 +408,7 @@ class LampLive(Live):
         super().observe(v,at,img,boxes,pose,True)
 
     def read_lamp(self,img,at,arrival):
+        if getattr(self,"arrival_only",False):return
         cfg=self.settings
         info={} if self.debug else None
         background=getattr(self.scene,"lamp_background",None)
