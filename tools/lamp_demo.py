@@ -133,6 +133,30 @@ def vote(points,ends):
     return i
 
 
+def upright_lower_point(points, boxes):
+    """A tall upright box can stop just before the lower stud of a close pair."""
+    boxes = np.asarray(boxes, dtype=float)
+    widths, heights = (boxes[:,2:] - boxes[:,:2]).T
+    if (np.any(heights < 205) or np.any(widths < 45)
+            or np.any(widths > heights*.37) or np.ptp(boxes,axis=0).max() > 10):
+        return None
+    # Only recover P09 below P08. Both the centre and perspective-adjusted
+    # bottom edge must agree against all studs and exclusions in all frames.
+    ends = np.array([contact(b) for b in boxes])
+    ends[:,1] = boxes[:,3] - 4
+    centre = ends.copy()
+    centre[:,0] = (boxes[:,0]+boxes[:,2])/2
+    lower = LABELS.index("P09")
+    upper = LABELS.index("P08")
+    if len(points) <= max(lower,upper) or points[lower][1] <= points[upper][1]:
+        return None
+    if np.max(np.linalg.norm(ends-points[lower], axis=1)) > 28:
+        return None
+    if vote(points,ends) == lower and vote(points,centre) == lower:
+        return lower
+    return None
+
+
 def display_axis_point(points, boxes, frames):
     """Use the screen's long axis when the metal tip extends past the box."""
     boxes = np.asarray(boxes, dtype=float)
@@ -244,6 +268,9 @@ def decide(model,frames,event,scene=None):
         else:
             i=display_axis_point(points,boxes,frames)
             if i is not None:event["tip_source"]="overhead_display_axis"
+        if i is None:
+            i=upright_lower_point(points,boxes)
+            if i is not None:event["tip_source"]="upright_lower_edge"
     if i is None:return "俯视工具未停稳或点位有歧义"
     key=LABELS[i]
     if i<COUNT and scene is not None and scene.protected(points[i]):

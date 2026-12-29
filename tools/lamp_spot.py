@@ -59,6 +59,26 @@ def load_settings(path):
     return LampSettings(**json.loads(path.read_text(encoding="utf8")))
 
 
+def _tool_context(image, u, v, masked):
+    """Calibrated side view: cool backlit display below the red LED."""
+    screen = image[v+5:v+40, max(0,u-17):u+18]
+    if not screen.size:
+        return False
+    b,_,r = cv.split(screen)
+    cold = cv.inRange(screen, (145,130,0), (255,255,255))
+    pixels = cv.countNonZero(cv.bitwise_and(cold, cv.compare(cv.subtract(b,r),12,cv.CMP_GE)))
+    if pixels < (60 if masked else 16):
+        return False
+    # A phone screen can illuminate fingers red too. Require amber tool trim.
+    trim = image[max(0,v-14):v+15, max(0,u-14):u+15]
+    housing = cv.inRange(trim, (0,0,0), (74,74,74))
+    if cv.countNonZero(housing) < .35 * housing.size:
+        return False
+    b,g,_ = cv.split(trim)
+    warm = cv.inRange(trim, (0,76,110), (255,255,255))
+    return cv.countNonZero(cv.bitwise_and(warm, cv.compare(cv.subtract(g,b),35,cv.CMP_GT))) >= 8
+
+
 def lamp(frame, cfg=DEFAULT, info=None, background=None):
     """Return the strongest spot in station coordinates, optionally explain filtering."""
     x0,y0,x1,y1 = cfg.bounds()
@@ -82,6 +102,7 @@ def lamp(frame, cfg=DEFAULT, info=None, background=None):
     if len(boxes)>160:
         if info is not None:info["reason"]="红色干扰过多，请缩小区域"
         return None
+    screen_gate = background is not None and getattr(profile,"short_diagonal",False)
     best, score = None, 0
     for contour in boxes:
         x,y,w,h = cv.boundingRect(contour)
@@ -92,7 +113,8 @@ def lamp(frame, cfg=DEFAULT, info=None, background=None):
         u,v = x+x0+w//2,y+y0+h//2
         if background is not None:
             base = int(background[v,u])
-            if base and bright < max(245,base+48):
+            masked = base and bright < max(245,base+48)
+            if masked and not (screen_gate and bright >= 245 and sat >= cfg.contrast+37):
                 continue
         reason = ""
         if area>cfg.area or max(w,h)>max(12,2.4*cfg.area**.5):
@@ -103,6 +125,8 @@ def lamp(frame, cfg=DEFAULT, info=None, background=None):
             reason="形状不符合灯点"
         elif bright<cfg.red+min(18,255-cfg.red) or sat<cfg.contrast+13:
             reason="亮度或红色差值不足"
+        elif screen_gate and not _tool_context(small,u,v,masked):
+            reason="缺少工具背光屏或外壳特征"
         else:
             radius=max(6,w,h)
             patch=small[max(0,v-radius):v+radius+1,max(0,u-radius):u+radius+1]
